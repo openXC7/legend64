@@ -59,6 +59,7 @@ struct lowrisc_sd_host {
 	int irq;
 	int int_en, width_setting;
 	bool dma;			/* the current data request is mapped for DMA */
+	u32 dma_addr;			/* and where */
 };
 
 static inline void sd_wr(struct lowrisc_sd_host *host, int reg, u64 val)
@@ -116,6 +117,8 @@ static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 		dma_unmap_sg(&host->pdev->dev, mrq->data->sg, 1, mmc_get_dma_dir(mrq->data));
 		host->dma = false;
 	}
+	/* (no DMA until the next request: the host fetches ahead for a write as soon as its data engine runs) */
+	sd_wr(host, dma_reg, 0);
 	/* Write something to end the command */
 	host->mrq = NULL;
 	host->cmd = NULL;
@@ -251,8 +254,7 @@ static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_comman
 	}
 	/* Send the command */
 	sd_reset(host, 0, 1, 0, 1);
-	if (!host->dma)
-		sd_wr(host, dma_reg, 0);
+	sd_wr(host, dma_reg, host->dma ? host->dma_addr | 1 : 0);
 	sd_wr(host, align_reg, 0);
 	sd_wr(host, arg_reg, cmd->arg);
 	sd_wr(host, cmd_reg, cmd->opcode);
@@ -273,19 +275,8 @@ static void lowrisc_sd_start_data(struct lowrisc_sd_host *host, struct mmc_data 
 	/* Set transfer length and blocksize */
 	sd_wr(host, blkcnt_reg, data->blocks);
 	sd_wr(host, blksiz_reg, data->blksz);
-	/* DMA if the request is one piece of memory on a four-byte boundary below 4 GiB */
-	if (data->sg_len == 1 && !((data->sg->offset | data->sg->length) & 3) &&
-	    dma_map_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data)) == 1) {
-		dma_addr_t a = sg_dma_address(data->sg);
-
-		if (upper_32_bits(a + len)) {
-			dma_unmap_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data));
-		} else {
-			host->dma = true;
-			sd_wr(host, dma_reg, lower_32_bits(a) | 1);
-			return;
-		}
-	}
+	if (host->dma)
+		return;
 	if (!(data->flags & MMC_DATA_READ)) {
 		static u8 bounce[LOWRISC_SD_BUF_SIZE] __aligned(8);
 		size_t i;
@@ -301,6 +292,8 @@ static void lowrisc_sd_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct lowrisc_sd_host *host = mmc_priv(mmc);
 	unsigned long flags;
+	bool dma = false;
+	u32 dma_addr = 0;
 
 	/* abort if card not present */
 	if (sd_rd(host, detect_resp) & 1) {
@@ -308,16 +301,35 @@ static void lowrisc_sd_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mmc_request_done(mmc, mrq);
 		return;
 	}
-	/* (the buffer, for what cannot go by DMA, takes no more than its size) */
-	if (mrq->data && mrq->data->blocks * mrq->data->blksz > LOWRISC_SD_BUF_SIZE &&
-	    (mrq->data->sg_len != 1 || ((mrq->data->sg->offset | mrq->data->sg->length) & 3))) {
-		mrq->cmd->error = -EINVAL;
-		mmc_request_done(mmc, mrq);
-		return;
+	/* DMA if the request is one piece of memory, on a four-byte boundary, below 4 GiB; else the
+	 * host's buffer, which takes no more than its size */
+	if (mrq->data) {
+		struct mmc_data *data = mrq->data;
+		size_t len = data->blocks * data->blksz;
+
+		dma = data->sg_len == 1 && !(len & 3) &&
+		      dma_map_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data)) == 1;
+		if (dma) {
+			dma_addr_t a = sg_dma_address(data->sg);
+
+			if ((a & 3) || sg_dma_len(data->sg) < len || upper_32_bits(a + len - 1)) {
+				dma_unmap_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data));
+				dma = false;
+			} else {
+				dma_addr = lower_32_bits(a);
+			}
+		}
+		if (!dma && len > LOWRISC_SD_BUF_SIZE) {
+			mrq->cmd->error = -EINVAL;
+			mmc_request_done(mmc, mrq);
+			return;
+		}
 	}
 	spin_lock_irqsave(&host->lock, flags);
 	WARN_ON(host->mrq);
 	host->mrq = mrq;
+	host->dma = dma;
+	host->dma_addr = dma_addr;
 	if (mrq->data)
 		lowrisc_sd_start_data(host, mrq->data);
 	lowrisc_sd_start_cmd(host, mrq->cmd);
