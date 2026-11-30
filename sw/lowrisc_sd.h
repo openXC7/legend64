@@ -4,14 +4,16 @@
 // lowRISC's bare-metal driver (bare_metal/examples/drivers/mmc/lowrisc_mmc.c); the register numbers are its
 // (arch/riscv/include/asm/lowrisc-sdhi.h), except that register 1 is a clock divider here.
 // sd_report() ('c') writes nothing to the card: the registers, the interrupt line, the card's initialisation
-// (CMD0, 8, ACMD41, CMD2, 3, 9, 7), its SCR over one data line and block 0 over four, then eight blocks in one
-// transfer. With -DSD_WRITE_TEST (the simulation's monitor only) 'C' also writes blocks 100 and 200..203 and
-// reads them back.
+// (CMD0, 8, ACMD41, CMD2, 3, 9, 7), its SCR over one data line and block 0 over four, eight blocks in one
+// transfer through the buffer, then 40 blocks by DMA into main memory (20 KiB a little below the top of RAM,
+// put back afterwards), the processor reading what the DMA wrote over what it had itself just written there
+// (so through the cache). With -DSD_WRITE_TEST (the simulation's monitor only) 'C' also writes block 100 from
+// the buffer and blocks 200..203 by DMA, and reads them back.
 #define LSD_BASE     0x40008000UL
 #define LSD(n)       REG64(LSD_BASE + 8 * (n))
 #define LSD_BUF      ((volatile uint8_t *)(LSD_BASE + 0x4000))      /* 4 KiB: eight blocks */
 enum { lsd_align, lsd_div, lsd_arg, lsd_cmd, lsd_setting, lsd_start, lsd_reset, lsd_blkcnt, lsd_blksize, lsd_timeout,
-       lsd_irq_en = 11, lsd_led = 15 };
+       lsd_dma, lsd_irq_en, lsd_led = 15 };
 enum { lsd_resp0, lsd_resp1, lsd_resp2, lsd_resp3, lsd_wait, lsd_status, lsd_packet0, lsd_packet1, lsd_data_wait,
        lsd_trans_cnt, lsd_detect = 12, lsd_xfr_addr, lsd_irq_stat };
 enum { LSD_NONE = 0, LSD_SHORT = 1, LSD_LONG = 3, LSD_DATA = 4, LSD_WRITE = 8, LSD_READ = 0x10, LSD_WIDE = 0x20 };
@@ -19,6 +21,8 @@ enum { LSD_ST_DATA_CRC_OK = 1 << 5, LSD_ST_CRC_OK = 1 << 6, LSD_ST_INDEX_OK = 1 
 #define PLIC(o)      REG32(0x0c000000UL + (o))
 static int sd_hc;                          // the card takes block numbers (else byte addresses)
 static uint32_t sd_rca, sd_wide, sd_tmo_clocks, sd_r[4];
+static uint64_t sd_dma;                    // the next data command's place in main memory (0: the buffer)
+#define LSD_MEM      (DDR_BASE + DDR_SIZE - 0x8000)                /* for the DMA test: 20 KiB and a guard each side */
 
 // the SD clock: the system clock / (2 * (n + 1)), not above hz
 static uint32_t sd_clock(uint32_t hz) {
@@ -41,6 +45,7 @@ static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uin
   LSD(lsd_align) = 0; LSD(lsd_arg) = arg; LSD(lsd_cmd) = cmd;
   LSD(lsd_setting) = how | ((how & LSD_DATA) ? sd_wide : 0);
   if (how & LSD_DATA) { LSD(lsd_blkcnt) = blocks; LSD(lsd_blksize) = blksize; }
+  LSD(lsd_dma) = (how & LSD_DATA) && sd_dma ? sd_dma | 1 : 0;
   LSD(lsd_start) = 0;
   LSD(lsd_reset) = 7;
   LSD(lsd_timeout) = sd_tmo_clocks;
@@ -59,6 +64,7 @@ static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uin
     else if (!e && (how & LSD_READ) && sd_wide && !(st & LSD_ST_DATA_CRC_OK)) e = 0x20;
   }
   sd_idle();
+  sd_dma = 0;
   return e;
 }
 #define SD_RSP (sd_r[0])                   /* a short response's 32 bits */
@@ -152,6 +158,23 @@ static int sd_report(void) {
         // eight blocks in one transfer (the whole buffer)
         if ((e = sd_cmd(18, 0, LSD_SHORT | LSD_DATA | LSD_READ, 8, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) { if (e) sd_fail("blocks 0..7 in one transfer", e); ok = !e; }
         if (!e) { puts_("  SD blocks 0..7 in one transfer: checksum "); puthex(sd_sum(LSD_BUF, 4096), 8); putch('\n'); }
+        if (!e) {      // 40 blocks by DMA
+          static uint8_t keep[40 * 512 + 512];
+          volatile uint8_t *m = (volatile uint8_t *)LSD_MEM;
+          int n = 40 * 512, clean = 1, same = 1;
+          for (int i = 0; i < n + 512; i++) { keep[i] = m[i]; m[i] = 0x5a; }
+          sd_dma = LSD_MEM + 256;
+          if ((e = sd_cmd(18, 0, LSD_SHORT | LSD_DATA | LSD_READ, 40, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) { if (e) sd_fail("blocks 0..39 by DMA", e); ok = !e; }
+          if (!e) {
+            for (int i = 0; i < 256; i++) if (m[i] != 0x5a || m[256 + n + i] != 0x5a) clean = 0;
+            for (int i = 0; i < 4096; i++) if (m[256 + i] != LSD_BUF[i]) same = 0;
+            puts_("  SD blocks 0..39 by DMA: checksum "); puthex(sd_sum(m + 256, n), 8);
+            puts_(clean ? ", memory round them untouched" : ", THE MEMORY ROUND THEM WAS CHANGED");
+            puts_(same ? ", as the buffer read them\n" : ", NOT AS THE BUFFER READ THEM\n");
+            ok = clean && same;
+          }
+          for (int i = 0; i < n + 512; i++) m[i] = keep[i];
+        }
       }
     }
   }
@@ -165,11 +188,14 @@ static void sd_write_test(void) {
   if (!sd_report()) return;
   for (int i = 0; i < 512; i++) LSD_BUF[i] = sd_pat(100, i);
   if ((e = sd_cmd(24, 100 * m, LSD_SHORT | LSD_DATA | LSD_WRITE, 1, 512))) { sd_fail("writing a block", e); return; }
-  for (int i = 0; i < 2048; i++) LSD_BUF[i] = sd_pat(200 + i / 512, i % 512);
+  volatile uint8_t *mem = (volatile uint8_t *)(DDR_BASE + 0x100000);
+  for (int i = 0; i < 2048; i++) mem[i] = sd_pat(200 + i / 512, i % 512);
+  sd_dma = DDR_BASE + 0x100000;
   if ((e = sd_cmd(25, 200 * m, LSD_SHORT | LSD_DATA | LSD_WRITE, 4, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) if (e) { sd_fail("writing four blocks", e); return; }
-  for (int i = 0; i < 2048; i++) LSD_BUF[i] = 0;
+  for (int i = 0; i < 2048; i++) mem[4096 + i] = 0;
+  sd_dma = DDR_BASE + 0x101000;
   if ((e = sd_cmd(18, 200 * m, LSD_SHORT | LSD_DATA | LSD_READ, 4, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) if (e) { sd_fail("reading four blocks", e); return; }
-  for (int i = 0; i < 2048; i++) if (LSD_BUF[i] != sd_pat(200 + i / 512, i % 512)) bad++;
+  for (int i = 0; i < 2048; i++) if (mem[4096 + i] != sd_pat(200 + i / 512, i % 512)) bad++;
   if ((e = sd_cmd(17, 100 * m, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512))) { sd_fail("reading a block", e); return; }
   for (int i = 0; i < 512; i++) if (LSD_BUF[i] != sd_pat(100, i)) bad++;
   puts_("  SD write test: "); if (bad) { putdec(bad); puts_(" bytes differ: FAILED\n"); } else puts_("OK\n");

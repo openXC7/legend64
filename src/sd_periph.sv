@@ -11,15 +11,22 @@
 //                 hid_addr[7:3], so lowRISC's drivers' register numbers stand:
 //     written:  0 align   1 clock divider (8 bits: SD clock = clk / (2 * (n + 1)))   2 argument   3 command index
 //               4 {data_start[2:0], setting[2:0]}   5 start   6 {sd_reset, clock on, data runs, command runs}
-//               7 block count   8 block size   9 timeout (SD clocks)   11 interrupt enable   15 LEDs
+//               7 block count   8 block size   9 timeout (SD clocks)   10 DMA: the address of the data in main
+//               memory (a multiple of 4), bit 0 set to use it   11 interrupt enable   15 LEDs
 //     read:     0-3 response words   4 command wait count   5 status   6,7 the command packet   8 data wait count
 //               9 transfer count   12 card detect (1: no card)   13 buffer transfer address   14 interrupt status
 //               {no card, card, data finished, command finished}   16-27 what was written to 0-11
 //   addr[11] = 1: the buffer, 512 doublewords (addr[8:0]).
+// DMA (register 10, bit 0): the data goes straight between the card and main memory, through the SoC's device
+// port into the cache (legend64_soc x_*: the port the Ethernet MAC uses), so what the card's data and the
+// processor see is one memory, and a transfer is not held to the buffer's eight blocks. The controller hands
+// over or asks for a 32-bit word at a time; each is one access of the port, and the SD clock is held (low:
+// the pad high) for as long as that takes -- a line fetched from the memory, the MAC first -- so nothing is
+// lost and nothing needs a FIFO. With bit 0 clear the data is in the buffer, as in periph_soc.sv.
 // What differs from periph_soc.sv, and why:
-//   * the SD clock is the system clock divided (lowRISC's sd_clock_divider, as its earlier systems had) and
-//     not a clock generator reprogrammed through register 1 and register 10: register 1 is the divider, there
-//     is no register 10, and the driver needs no table of generator settings for the board's clock.
+//   * the SD clock is the system clock divided (as lowRISC's sd_clock_divider, which its earlier systems
+//     had, with a way to hold it) and not a clock generator reprogrammed through register 1 and register 10:
+//     register 1 is the divider, and the driver needs no table of generator settings for the board's clock.
 //   * the card's lines are taken through two flip-flops on the system clock (the SD clock is derived from it)
 //     where periph_soc.sv has a majority filter on a 200 MHz clock.
 //   * the data lines are driven high while command 0 is sent: the VC707's slot is behind an auto-direction
@@ -40,6 +47,15 @@ module sd_periph (
     output reg   [63:0] rdata,
     output reg          irq,
     output reg   [21:0] to_led,
+    // the SoC's DMA port (legend64_soc x_*): a doubleword of main memory with byte enables
+    output wire         x_req,
+    output wire         x_we,
+    output wire  [29:0] x_addr,
+    output wire  [63:0] x_wdata,
+    output wire  [7:0]  x_be,
+    input  wire         x_gnt,
+    input  wire         x_rvalid,
+    input  wire  [63:0] x_rdata,
     // the card
     output wire         sd_clk_o,    // the clock pad's value
     output wire         sd_clk_oe,
@@ -70,6 +86,7 @@ module sd_periph (
    reg [15:0]  sd_blkcnt_reg;
    reg [11:0]  sd_blksize_reg;
    reg [3:0]   sd_irq_en_reg, sd_irq_stat_reg;
+   reg [31:0]  sd_dma_reg;                  // the data's address in main memory; bit 0: DMA
    reg         sd_detect_reg;
    wire [31:0] sd_status;
 
@@ -80,7 +97,7 @@ module sd_periph (
           sd_data_start_reg <= 0; sd_cmd_setting_reg <= 0; sd_cmd_start_reg <= 0;
           sd_reset <= 0; sd_clk_rst <= 0; sd_data_rst <= 0; sd_cmd_rst <= 0;
           sd_blkcnt_reg <= 0; sd_blksize_reg <= 0; sd_cmd_timeout_reg <= 0;
-          sd_irq_stat_reg <= 0; sd_irq_en_reg <= 0; irq <= 0; to_led <= 0;
+          sd_irq_stat_reg <= 0; sd_irq_en_reg <= 0; irq <= 0; to_led <= 0; sd_dma_reg <= 0;
        end
      else
        begin
@@ -98,6 +115,7 @@ module sd_periph (
               7: sd_blkcnt_reg <= wdata[15:0];
               8: sd_blksize_reg <= wdata[11:0];
               9: sd_cmd_timeout_reg <= wdata[31:0];
+              10: sd_dma_reg <= {wdata[31:2], 1'b0, wdata[0]};
               11: sd_irq_en_reg <= wdata[3:0];
               15: to_led <= wdata[21:0];
               default:;
@@ -105,8 +123,9 @@ module sd_periph (
        end
 
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
-   wire        sd_clk;
-   sd_clock_divider sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .SD_CLK(sd_clk));
+   // (and held low while a word of a DMA transfer is on its way: sd_hold, below)
+   wire        sd_clk, sd_hold;
+   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_CLK(sd_clk));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -206,12 +225,77 @@ module sd_periph (
    always @(negedge sd_clk) if (tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
    wire [63:0] douta, doutb;
    wire [31:0] swapbein = {data_in_rx[7:0], data_in_rx[15:8], data_in_rx[23:16], data_in_rx[31:24]};
-   wire [7:0]  rx_wr = rx_wr_en ? (sd_xfr_addr[0] ? 8'hF0 : 8'h0F) : 8'h00;
-   assign data_out_tx = sd_xfr_addr_prev ? {douta[39:32], douta[47:40], douta[55:48], douta[63:56]}
+   wire        dma = sd_dma_reg[0];
+   wire [7:0]  rx_wr = (rx_wr_en && !dma) ? (sd_xfr_addr[0] ? 8'hF0 : 8'h0F) : 8'h00;
+   reg  [31:0] dma_tx_q;                    // the word the controller is sending, as it was in memory
+   assign data_out_tx = dma ? {dma_tx_q[7:0], dma_tx_q[15:8], dma_tx_q[23:16], dma_tx_q[31:24]}
+                      : sd_xfr_addr_prev ? {douta[39:32], douta[47:40], douta[55:48], douta[63:56]}
                                          : {douta[7:0], douta[15:8], douta[23:16], douta[31:24]};
    sd_periph_buf sd_buf (
        .clka(sd_clk), .ena(tx_rd | rx_wr_en), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
        .clkb(clk), .enb(buf_en), .web(buf_we), .addrb(addr[8:0]), .dinb(wdata), .doutb(doutb));
+
+   // ---- DMA. The controller's two strobes are taken where the buffer takes them, on the falling edge of the
+   // SD clock: a word received (rx_wr_en) is kept and flagged, a word asked for (tx_rd) is handed over from
+   // the one fetched ahead and the next is fetched. Each flag holds the SD clock low until the system-clock
+   // side has done its access, so the controller's next rising edge -- the only place it can produce or ask
+   // for another word -- comes after it. The words' place: the address in register 10 plus four times their
+   // number in the transfer, counted here from the data engine's reset (the buffer's own counter wraps at 4 KiB).
+   reg         rx_tgl, tx_tgl;
+   reg  [31:0] dma_rx_q;
+   reg  [31:0] dma_tx_word;                 // the word fetched ahead
+   always @(negedge sd_clk or posedge rst)
+     if (rst) begin rx_tgl <= 1'b0; tx_tgl <= 1'b0; end
+     else
+       begin
+          if (rx_wr_en && dma) begin dma_rx_q <= swapbein; rx_tgl <= ~rx_tgl; end
+          if (tx_rd && dma) begin dma_tx_q <= dma_tx_word; tx_tgl <= ~tx_tgl; end
+       end
+   reg         rx_seen, tx_seen, tx_have, x_busy, x_rd_wait, x_is_tx;
+   reg  [27:0] dma_idx;                     // words done
+   wire        dma_wr   = sd_data_start_reg[0];                    // memory to card
+   wire        dma_run  = dma && sd_data_rst && sd_clk_rst;
+   wire        rx_pend  = rx_tgl != rx_seen;
+   wire        tx_pend  = tx_tgl != tx_seen;
+   wire        tx_need  = dma_run && dma_wr && (!tx_have || tx_pend);
+   assign sd_hold = dma && (rx_pend || tx_need);
+   wire [31:0] dma_addr = {sd_dma_reg[31:2], 2'b00} + {2'b00, dma_idx, 2'b00} + ((tx_pend && !rx_pend) ? 32'd4 : 32'd0);
+   reg  [29:0] x_addr_q;
+   reg         x_we_q;
+   assign x_req   = x_busy && !x_rd_wait;
+   assign x_we    = x_we_q;
+   assign x_addr  = x_addr_q;
+   assign x_wdata = {dma_rx_q, dma_rx_q};
+   assign x_be    = x_addr_q[2] ? 8'hF0 : 8'h0F;
+   always @(posedge clk)
+     if (rst || !dma_run)
+       begin
+          rx_seen <= rx_tgl; tx_seen <= tx_tgl; tx_have <= 1'b0; x_busy <= 1'b0; x_rd_wait <= 1'b0; dma_idx <= 0;
+       end
+     else if (!x_busy)
+       begin
+          if (rx_pend) begin x_busy <= 1'b1; x_we_q <= 1'b1; x_addr_q <= dma_addr[29:0]; end
+          else if (tx_need)
+            begin
+               // the word after the one just handed over (or the first)
+               x_busy <= 1'b1; x_we_q <= 1'b0; x_addr_q <= dma_addr[29:0];
+               if (tx_pend) begin tx_seen <= tx_tgl; dma_idx <= dma_idx + 1; end
+               tx_have <= 1'b0;
+            end
+       end
+     else if (x_we_q)
+       begin
+          if (x_gnt) begin x_busy <= 1'b0; rx_seen <= rx_tgl; dma_idx <= dma_idx + 1; end
+       end
+     else
+       begin
+          if (x_gnt) x_rd_wait <= 1'b1;
+          if (x_rd_wait && x_rvalid)
+            begin
+               x_busy <= 1'b0; x_rd_wait <= 1'b0; tx_have <= 1'b1;
+               dma_tx_word <= x_addr_q[2] ? x_rdata[63:32] : x_rdata[31:0];
+            end
+       end
 
    // ---- status and responses back to the system clock
    reg [133:0] sd_cmd_response_reg;
@@ -256,6 +340,7 @@ module sd_periph (
       23: sd_cmd_resp_sel = {16'b0, sd_blkcnt_reg};
       24: sd_cmd_resp_sel = {20'b0, sd_blksize_reg};
       25: sd_cmd_resp_sel = sd_cmd_timeout_reg;
+      26: sd_cmd_resp_sel = sd_dma_reg;
       27: sd_cmd_resp_sel = {28'b0, sd_irq_en_reg};
       default: sd_cmd_resp_sel = 32'HDEADBEEF;
      endcase
@@ -268,6 +353,27 @@ module sd_periph (
           if (busy) begin ack <= 1'b1; rdata <= addr[11] ? doutb : {32'b0, sd_cmd_resp_sel}; end
           if (!req) ack <= 1'b0;
        end
+endmodule
+
+// The SD clock: CLK / (2 * (DIVIDER + 1)) through a clock buffer, as lowRISC's sd_clock_divider, and held low
+// while HOLD is set (it finishes a high phase first).
+module sd_periph_clk (
+    input  wire       CLK,
+    input  wire [7:0] DIVIDER,
+    input  wire       RST,
+    input  wire       HOLD,
+    output wire       SD_CLK
+);
+   reg [7:0] ClockDiv;
+   reg       SD_CLK_O;
+   BUFG SD_CLK_buf_inst (.O(SD_CLK), .I(SD_CLK_O));
+   always @(posedge CLK or posedge RST)
+     if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; end
+     else if (ClockDiv == DIVIDER)
+       begin
+          if (!(HOLD && !SD_CLK_O)) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; end
+       end
+     else ClockDiv <= ClockDiv + 8'h1;
 endmodule
 
 // The buffer: a true dual-port memory of 512 doublewords with byte write enables, port A on the falling edge

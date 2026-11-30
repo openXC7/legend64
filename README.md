@@ -22,10 +22,15 @@ Memory map: the SD host's registers are doublewords at `0x4000_8000` (the regist
 lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. Everything else is
 legend64's map.
 
+DMA: with register 10 set to the data's address in main memory (bit 0 set), the data goes straight between
+the card and memory through the port into the cache that the Ethernet MAC uses, a 32-bit word at a time,
+with the SD clock held while each word is on its way. The monitor and the Linux driver both use it; the
+buffer remains for the monitor's first reads and for memory that is not on a four-byte boundary.
+
 What differs from `periph_soc.sv`:
 
-* The SD clock is the system clock divided (`sd_clock_divider`), not a clock generator reprogrammed by
-  the driver. Register 1 is the divider: SD clock = clk / (2 (n + 1)).
+* The SD clock is the system clock divided (as `sd_clock_divider`, with a way to hold it), not a clock
+  generator reprogrammed by the driver. Register 1 is the divider: SD clock = clk / (2 (n + 1)).
 * The card's lines come in through two flip-flops on the system clock. With the level shifter's delay
   this limits the card's clock to about an eighth of the system clock.
 * The data lines are driven high while command 0 is sent. The slot is behind an auto-direction level

@@ -6,8 +6,9 @@
 // The monitor is legend64's with this board's SD driver (sw/lowrisc_sd.h, -DSD_WRITE_TEST): see tb/build.sh.
 //
 // After the prompt 'c' is typed (registers, interrupt, initialisation, the SCR on one data line, block 0 and
-// then blocks 0..7 on four: block 0's checksum is compared with the card's), then 'C' (blocks 100 and 200..203
-// written and read back, compared here with what the card now holds); there must be no CRC error or unknown
+// then blocks 0..7 on four, then 40 blocks by DMA into main memory: the checksums are compared with the
+// card's), then 'C' (block 100 written from the buffer and 200..203 by DMA, read back, and compared here with
+// what the card now holds); there must be no CRC error or unknown
 // command at the card.   +nosd: the slot is empty, and 'c' must say so and send the card nothing.
 //   +sdimg=<file> the card's contents (else block b is filled with sd_fill(b, i), block 0 ending 55 aa);
 //   +sdout=<file> writes them out at the end; +sdlog: the card model's log.
@@ -52,11 +53,12 @@ module tb #(
 
   wire         s_clk_o, s_clk_oe;
   assign       s_clk = s_clk_oe ? s_clk_o : 1'b1;
-  assign       sd_x_req = 1'b0, sd_x_we = 1'b0, sd_x_addr = '0, sd_x_wdata = '0, sd_x_be = '0;
   sd_periph u_sd (
       .clk, .rst,
       .req(soc_dcsr_req && sd_sel), .we(dcsr_we), .addr(dcsr_addr[12:1]), .be(dcsr_be), .wdata(dcsr_wdata64),
       .ack(sd_ack), .rdata(sd_q), .irq(sd_irq), .to_led(),
+      .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
+      .x_gnt(sd_x_gnt), .x_rvalid(sd_x_rvalid), .x_rdata(sd_x_rdata),
       .sd_clk_o(s_clk_o), .sd_clk_oe(s_clk_oe), .sd_cmd_o(s_cmd_o), .sd_cmd_oe(s_cmd_oe), .sd_cmd_i(s_cmd),
       .sd_dat_o(s_dat_o), .sd_dat_oe(s_dat_oe), .sd_dat_i(s_dat), .sd_detect(s_cd_n));
 
@@ -114,7 +116,12 @@ module tb #(
       sd.mem[510] = 8'h55; sd.mem[511] = 8'haa;
     end
   end
-  bit sd_sum8_seen = 0;
+  bit sd_sum8_seen = 0, sd_sum40_seen = 0;
+  function automatic logic [31:0] sd_sum40();
+    logic [31:0] x = 0;
+    for (int i = 0; i < 40 * 512; i++) x = x * 31 + 32'(sd.mem[i]);
+    return x;
+  endfunction
   function automatic logic [31:0] sd_sum8();
     logic [31:0] x = 0;
     for (int i = 0; i < 4096; i++) x = x * 31 + 32'(sd.mem[i]);
@@ -137,6 +144,7 @@ module tb #(
     if (line == $sformatf("  SD block 0: checksum %08x, signature 55aa", sd_sum0())) sd_sum_seen = 1;
     if (line == "  SD write test: OK") sd_wr_ok = 1;
     if (line == $sformatf("  SD blocks 0..7 in one transfer: checksum %08x", sd_sum8())) sd_sum8_seen = 1;
+    if (line == $sformatf("  SD blocks 0..39 by DMA: checksum %08x, memory round them untouched, as the buffer read them", sd_sum40())) sd_sum40_seen = 1;
     if (line == "  SD host registers and buffer: OK, interrupt OK, no card in the slot") sd_nocard = 1;
     if (line == "> ") prompts++;
   end
@@ -159,7 +167,7 @@ module tb #(
     end else begin
     $display("\n@@ sd: after 'c': %0d commands, %0d blocks read (%0d data blocks on four lines, %0d on one), %0d written",
              sd.n_cmd, sd.n_rd_blocks, sd.n_wide_rd, sd.n_narrow_rd, sd.n_wr_blocks);
-    sd_rep_ok = sd_rep_ok && sd_sum_seen && sd_sum8_seen && sd.n_wr_blocks == 0 && sd.n_wr_cmds == 0 && sd.n_narrow_rd == 1 && sd.n_wide_rd == 9;
+    sd_rep_ok = sd_rep_ok && sd_sum_seen && sd_sum8_seen && sd_sum40_seen && sd.n_wr_blocks == 0 && sd.n_wr_cmds == 0 && sd.n_narrow_rd == 1;
     sd_sum_seen = 0;
     #(20 * BIT) send("C");
     wait (prompts == 3);

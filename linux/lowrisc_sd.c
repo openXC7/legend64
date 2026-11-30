@@ -9,8 +9,10 @@
  * for a current kernel and this system:
  *  - register 1 is a divider of the system clock (SD clock = clk / (2 * (n + 1))), where the
  *    Rocket systems reprogram a clock generator; the clock's rate comes from the device tree;
- *  - the buffer is 4 KiB at 0x4000 from the registers, and a transfer may be eight blocks (the
- *    data engine here goes on from one block to the next);
+ *  - the data goes by DMA, straight between the card and the pages of the request (register 10:
+ *    the address, bit 0 set), so a transfer is as many blocks as the request has; the host's
+ *    buffer (4 KiB at 0x4000 from the registers, eight blocks) is used only for a request whose
+ *    memory is not on a four-byte boundary;
  *  - the command engine is waited for before it is given the next command: it leaves a command
  *    only when it has seen "start" low for one SD clock, which at 400 kHz is longer than this
  *    processor takes to come back with the next request.
@@ -18,6 +20,7 @@
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -32,7 +35,7 @@
 #define DRIVER_NAME "lowrisc-mmc"
 
 enum { align_reg, clk_div_reg, arg_reg, cmd_reg, setting_reg, start_reg, reset_reg, blkcnt_reg,
-       blksiz_reg, timeout_reg, irq_en_reg = 11, led_reg = 15 };
+       blksiz_reg, timeout_reg, dma_reg, irq_en_reg, led_reg = 15 };
 enum { resp0, resp1, resp2, resp3, wait_resp, status_resp, packet_resp0, packet_resp1,
        data_wait_resp, trans_cnt_resp, detect_resp = 12, xfr_addr_resp, irq_stat_resp,
        timeout_resp = 25 };
@@ -41,6 +44,7 @@ enum { ST_DATA_CRC_OK = BIT(5), ST_CRC_OK = BIT(6), ST_CMD_END = BIT(8), ST_DATA
 enum { SET_RESP = 1, SET_LONG = 2, SET_DATA = 4, SET_WRITE = 8, SET_READ = 0x10, SET_WIDE = 0x20 };
 #define LOWRISC_SD_BUF		0x4000		/* the buffer, from the registers */
 #define LOWRISC_SD_BUF_SIZE	4096
+#define LOWRISC_SD_MAX_BLOCKS	256		/* by DMA: 128 KiB in a request */
 
 struct lowrisc_sd_host {
 	struct platform_device *pdev;
@@ -54,6 +58,7 @@ struct lowrisc_sd_host {
 	u32 timeout;			/* SD clocks */
 	int irq;
 	int int_en, width_setting;
+	bool dma;			/* the current data request is mapped for DMA */
 };
 
 static inline void sd_wr(struct lowrisc_sd_host *host, int reg, u64 val)
@@ -107,6 +112,10 @@ static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 {
 	struct mmc_request *mrq = host->mrq;
 
+	if (host->dma) {
+		dma_unmap_sg(&host->pdev->dev, mrq->data->sg, 1, mmc_get_dma_dir(mrq->data));
+		host->dma = false;
+	}
 	/* Write something to end the command */
 	host->mrq = NULL;
 	host->cmd = NULL;
@@ -169,7 +178,7 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		data->error = -ETIMEDOUT;
 	else if ((data->flags & MMC_DATA_READ) && host->width_setting && !(status & ST_DATA_CRC_OK))
 		data->error = -EILSEQ;	/* (the flag is the four lines' together: it says nothing on one line) */
-	if (!data->error && (data->flags & MMC_DATA_READ)) {
+	if (!data->error && (data->flags & MMC_DATA_READ) && !host->dma) {
 		static u8 bounce[LOWRISC_SD_BUF_SIZE] __aligned(8);
 		size_t i;
 
@@ -242,6 +251,8 @@ static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_comman
 	}
 	/* Send the command */
 	sd_reset(host, 0, 1, 0, 1);
+	if (!host->dma)
+		sd_wr(host, dma_reg, 0);
 	sd_wr(host, align_reg, 0);
 	sd_wr(host, arg_reg, cmd->arg);
 	sd_wr(host, cmd_reg, cmd->opcode);
@@ -262,6 +273,19 @@ static void lowrisc_sd_start_data(struct lowrisc_sd_host *host, struct mmc_data 
 	/* Set transfer length and blocksize */
 	sd_wr(host, blkcnt_reg, data->blocks);
 	sd_wr(host, blksiz_reg, data->blksz);
+	/* DMA if the request is one piece of memory on a four-byte boundary below 4 GiB */
+	if (data->sg_len == 1 && !((data->sg->offset | data->sg->length) & 3) &&
+	    dma_map_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data)) == 1) {
+		dma_addr_t a = sg_dma_address(data->sg);
+
+		if (upper_32_bits(a + len)) {
+			dma_unmap_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data));
+		} else {
+			host->dma = true;
+			sd_wr(host, dma_reg, lower_32_bits(a) | 1);
+			return;
+		}
+	}
 	if (!(data->flags & MMC_DATA_READ)) {
 		static u8 bounce[LOWRISC_SD_BUF_SIZE] __aligned(8);
 		size_t i;
@@ -284,7 +308,9 @@ static void lowrisc_sd_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mmc_request_done(mmc, mrq);
 		return;
 	}
-	if (mrq->data && mrq->data->blocks * mrq->data->blksz > LOWRISC_SD_BUF_SIZE) {
+	/* (the buffer, for what cannot go by DMA, takes no more than its size) */
+	if (mrq->data && mrq->data->blocks * mrq->data->blksz > LOWRISC_SD_BUF_SIZE &&
+	    (mrq->data->sg_len != 1 || ((mrq->data->sg->offset | mrq->data->sg->length) & 3))) {
 		mrq->cmd->error = -EINVAL;
 		mmc_request_done(mmc, mrq);
 		return;
@@ -360,14 +386,18 @@ static int lowrisc_sd_probe(struct platform_device *pdev)
 	mmc->caps &= ~MMC_CAP_8_BIT_DATA;
 	mmc->caps2 |= MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC | MMC_CAP2_NO_WRITE_PROTECT;
 	mmc->max_blk_size = 512;
-	mmc->max_blk_count = LOWRISC_SD_BUF_SIZE / 512;
-	mmc->max_req_size = LOWRISC_SD_BUF_SIZE;
-	mmc->max_seg_size = LOWRISC_SD_BUF_SIZE;
-	mmc->max_segs = LOWRISC_SD_BUF_SIZE / 512;
+	mmc->max_blk_count = LOWRISC_SD_MAX_BLOCKS;
+	mmc->max_req_size = LOWRISC_SD_MAX_BLOCKS * 512;
+	mmc->max_seg_size = mmc->max_req_size;
+	mmc->max_segs = 1;
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
 	host->timeout = host->ref_clk / 512;
 
 	sd_irq_en(host, 0);
 	sd_reset(host, 0, 0, 0, 0);
+	sd_wr(host, dma_reg, 0);
 	sd_wr(host, clk_div_reg, 255);
 	sd_wr(host, start_reg, 0);
 	sd_reset(host, 0, 1, 0, 1);

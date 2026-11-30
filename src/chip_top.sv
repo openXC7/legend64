@@ -273,11 +273,13 @@ module chip_top #(
       .ref_clk(freq_ref), .ref_rst(mem_rst), .clk(clk_sys), .rst(rst_sys), .hz(clk_meas_hz));
 
   // ---- the SD card host: lowRISC's (sd_periph.sv), registers and buffer at 0x4000_8000, interrupt PLIC
-  // source 4. It has no DMA: the SoC's device port is left to the Ethernet MAC. SDIO_SDDET does not move on
-  // this board (the slot's switch has no common connection): a card is taken to be there.
+  // source 4, its DMA on the SoC's device port into the cache (after the Ethernet MAC's). SDIO_SDDET does not
+  // move on this board (the slot's switch has no common connection): a card is taken to be there.
   wire [7:0]   dcsr_be;
-  wire [63:0]  dcsr_wdata64, sd_q;
-  wire         sd_ack, sd_irq;
+  wire [63:0]  dcsr_wdata64, sd_q, sd_x_wdata, sd_x_rdata;
+  wire         sd_ack, sd_irq, sd_x_req, sd_x_we, sd_x_gnt, sd_x_rvalid;
+  wire [29:0]  sd_x_addr;
+  wire [7:0]   sd_x_be;
   generate if (SDCARD) begin : g_sd
     wire [3:0] sd_dat_o, sd_dat_i;
     wire       sd_clk_o, sd_clk_oe, sd_cmd_o, sd_cmd_oe, sd_cmd_i, sd_dat_oe;
@@ -285,6 +287,8 @@ module chip_top #(
         .clk(clk_sys), .rst(rst_sys),
         .req(soc_dcsr_req && sd_sel), .we(dcsr_we), .addr(dcsr_addr[12:1]), .be(dcsr_be), .wdata(dcsr_wdata64),
         .ack(sd_ack), .rdata(sd_q), .irq(sd_irq), .to_led(),
+        .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
+        .x_gnt(sd_x_gnt), .x_rvalid(sd_x_rvalid), .x_rdata(sd_x_rdata),
         .sd_clk_o(sd_clk_o), .sd_clk_oe(sd_clk_oe), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe), .sd_cmd_i(sd_cmd_i),
         .sd_dat_o(sd_dat_o), .sd_dat_oe(sd_dat_oe), .sd_dat_i(sd_dat_i), .sd_detect(1'b0));
     OBUFT u_obuf_sdclk  (.O(sdio_clk), .I(sd_clk_o), .T(!sd_clk_oe));
@@ -294,6 +298,7 @@ module chip_top #(
     end
   end else begin : g_nosd
     assign sd_ack = 1'b0; assign sd_q = 64'h0; assign sd_irq = 1'b0;
+    assign sd_x_req = 1'b0; assign sd_x_we = 1'b0; assign sd_x_addr = 30'h0; assign sd_x_wdata = 64'h0; assign sd_x_be = 8'h0;
     assign sdio_clk = 1'b0;
   end endgenerate
   legend64_soc #(.CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
@@ -307,7 +312,8 @@ module chip_top #(
       .dcsr_ack(dcsr_ack || sd_ack), .dcsr_rdata(sd_sel ? sd_q[31:0] : dcsr_rdata),
       .dcsr_be, .dcsr_wdata64, .dcsr_wide(sd_sel), .dcsr_rdata_hi(sd_q[63:32]),
       .ext_irq(1'b0), .ext_irq2(sd_irq),
-      .x_gnt(), .x_rvalid(), .x_rdata(),
+      .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
+      .x_gnt(sd_x_gnt), .x_rvalid(sd_x_rvalid), .x_rdata(sd_x_rdata),
       .uart_tx(UART_TX), .uart_rx(UART_RX), .led(soc_led), .dip(GPIO_DIP_SW), .btn(GPIO_SW),
       .mac_clk(eth_rx_clk), .mac_rst(eth_rx_rst), .mac_tx_clk(eth_tx_clk), .mac_tx_rst(eth_tx_rst), .tx_pcs_frames,
       .rx_tdata, .rx_tvalid, .rx_tlast, .rx_tuser, .tx_tdata, .tx_tvalid, .tx_tlast, .tx_tready,
