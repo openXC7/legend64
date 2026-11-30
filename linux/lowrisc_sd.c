@@ -16,6 +16,8 @@
  *  - the command engine is waited for before it is given the next command: it leaves a command
  *    only when it has seen "start" low for one SD clock, which at 400 kHz is longer than this
  *    processor takes to come back with the next request.
+ *  - a request's stop command (the CMD12 that ends an open-ended transfer of several blocks) is
+ *    sent here after the data; the Rocket systems' driver never met one, a block to a request.
  * Registers are doublewords: the number of each is its index in 64-bit words from the base.
  */
 #include <linux/clk.h>
@@ -129,6 +131,8 @@ static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 	mmc_request_done(host->mmc, mrq);
 }
 
+static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_command *cmd);
+
 static void lowrisc_sd_cmd_irq(struct lowrisc_sd_host *host, u32 status)
 {
 	struct mmc_command *cmd = host->cmd;
@@ -156,6 +160,10 @@ static void lowrisc_sd_cmd_irq(struct lowrisc_sd_host *host, u32 status)
 		/* R1, R1B, R3, R6, R7 */
 		cmd->resp[0] = sd_rd(host, resp0);
 	}
+	if (cmd->error && cmd->opcode != SD_SEND_IF_COND && cmd->opcode != MMC_SEND_OP_COND &&
+	    cmd->opcode != 5 && cmd->opcode != MMC_APP_CMD)
+		dev_warn_ratelimited(&host->pdev->dev, "command error %d: cmd %u arg %08x, status %08x, waited %u of %u clocks\n",
+				     cmd->error, cmd->opcode, cmd->arg, status, sd_rd(host, wait_resp), host->timeout);
 	/* If there is data to handle we will finish the request in the data end handler. */
 	if (host->data && !cmd->error) {
 		host->int_en |= SD_CARD_RW_END;
@@ -189,7 +197,18 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 			*(u64 *)(bounce + i) = __raw_readq(host->ioaddr + LOWRISC_SD_BUF + i);
 		sg_copy_from_buffer(data->sg, data->sg_len, bounce, len);
 	}
+	if (data->error)
+		dev_warn_ratelimited(&host->pdev->dev,
+			"data error %d: cmd %u arg %08x, %u blocks of %u, %s, status %08x, waited %u of %u clocks, transfer count %u\n",
+			data->error, host->mrq->cmd->opcode, host->mrq->cmd->arg, data->blocks, data->blksz,
+			host->dma ? "DMA" : "buffer", status, sd_rd(host, data_wait_resp), host->timeout,
+			sd_rd(host, trans_cnt_resp));
 	data->bytes_xfered = data->error ? 0 : len;
+	/* the card goes on sending or expecting blocks until it is told to stop */
+	if (host->mrq->stop) {
+		lowrisc_sd_start_cmd(host, host->mrq->stop);
+		return;
+	}
 	lowrisc_sd_finish_request(host);
 }
 
@@ -254,7 +273,7 @@ static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_comman
 	}
 	/* Send the command */
 	sd_reset(host, 0, 1, 0, 1);
-	sd_wr(host, dma_reg, host->dma ? host->dma_addr | 1 : 0);
+	sd_wr(host, dma_reg, (host->dma && data) ? host->dma_addr | 1 : 0);
 	sd_wr(host, align_reg, 0);
 	sd_wr(host, arg_reg, cmd->arg);
 	sd_wr(host, cmd_reg, cmd->opcode);
