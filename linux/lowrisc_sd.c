@@ -57,7 +57,8 @@ struct lowrisc_sd_host {
 	struct mmc_data *data;		/* current data request */
 	void __iomem *ioaddr;
 	unsigned long ref_clk;		/* the system clock, Hz */
-	u32 timeout;			/* SD clocks */
+	u32 timeout;			/* SD clocks: a second, for a command's answer and for read data */
+	u32 cur_timeout;		/* the current request's: longer for a write, whose card may be busy for seconds */
 	int irq;
 	int int_en, width_setting;
 	struct timer_list watchdog;	/* a request the host never finishes */
@@ -146,7 +147,7 @@ static void lowrisc_sd_cmd_irq(struct lowrisc_sd_host *host, u32 status)
 	}
 	host->cmd = NULL;
 	if (cmd->flags & MMC_RSP_PRESENT) {
-		if (sd_rd(host, wait_resp) >= host->timeout)
+		if (sd_rd(host, wait_resp) >= host->cur_timeout)
 			cmd->error = -ETIMEDOUT;
 		else if ((cmd->flags & MMC_RSP_CRC) && !(cmd->flags & MMC_RSP_136) && !(status & ST_CRC_OK))
 			cmd->error = -EILSEQ;
@@ -165,7 +166,7 @@ static void lowrisc_sd_cmd_irq(struct lowrisc_sd_host *host, u32 status)
 	if (cmd->error && cmd->opcode != SD_SEND_IF_COND && cmd->opcode != MMC_SEND_OP_COND &&
 	    cmd->opcode != 5 && cmd->opcode != MMC_APP_CMD)
 		dev_warn_ratelimited(&host->pdev->dev, "command error %d: cmd %u arg %08x, status %08x, waited %u of %u clocks\n",
-				     cmd->error, cmd->opcode, cmd->arg, status, sd_rd(host, wait_resp), host->timeout);
+				     cmd->error, cmd->opcode, cmd->arg, status, sd_rd(host, wait_resp), host->cur_timeout);
 	/* If there is data to handle we will finish the request in the data end handler. */
 	if (host->data && !cmd->error) {
 		host->int_en |= SD_CARD_RW_END;
@@ -187,11 +188,11 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		return;
 	}
 	len = data->blocks * data->blksz;
-	if (sd_rd(host, data_wait_resp) >= host->timeout)
+	if (sd_rd(host, data_wait_resp) >= host->cur_timeout)
 		data->error = -ETIMEDOUT;
 	else if ((data->flags & MMC_DATA_READ) && host->width_setting && !(status & ST_DATA_CRC_OK))
 		data->error = -EILSEQ;	/* (the flag is the four lines' together: it says nothing on one line) */
-	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) >= host->timeout)
+	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) >= host->cur_timeout)
 		data->error = -ETIMEDOUT;	/* the card did not acknowledge a block, or stayed busy */
 	if (!data->error && (data->flags & MMC_DATA_READ) && !host->dma) {
 		static u8 bounce[LOWRISC_SD_BUF_SIZE] __aligned(8);
@@ -205,8 +206,11 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		dev_warn_ratelimited(&host->pdev->dev,
 			"data error %d: cmd %u arg %08x, %u blocks of %u, %s, status %08x, waited %u of %u clocks, transfer count %u\n",
 			data->error, host->mrq->cmd->opcode, host->mrq->cmd->arg, data->blocks, data->blksz,
-			host->dma ? "DMA" : "buffer", status, sd_rd(host, data_wait_resp), host->timeout,
+			host->dma ? "DMA" : "buffer", status, sd_rd(host, data_wait_resp), host->cur_timeout,
 			sd_rd(host, trans_cnt_resp));
+	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) > host->timeout / 4)
+		dev_info_ratelimited(&host->pdev->dev, "slow write: cmd %u arg %08x, %u blocks, the card was busy for %u clocks of %u a second\n",
+				     host->mrq->cmd->opcode, host->mrq->cmd->arg, data->blocks, sd_rd(host, data_wait_resp), host->timeout);
 	data->bytes_xfered = data->error ? 0 : len;
 	/* the card goes on sending or expecting blocks until it is told to stop */
 	if (host->mrq->stop) {
@@ -284,12 +288,18 @@ static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_comman
 	sd_wr(host, setting_reg, setting);
 	sd_wr(host, start_reg, 0);
 	sd_reset(host, 0, 1, 1, 1);
-	sd_wr(host, timeout_reg, host->timeout);
+	/*
+	 * The host's one timeout covers the answer, the wait for read data and the card's busy time after a
+	 * written block. A card rewriting used space can stay busy for well over a second (the core allows
+	 * an SD card three): a write gets five seconds, everything else one.
+	 */
+	host->cur_timeout = (data && !(data->flags & MMC_DATA_READ)) ? 5 * host->timeout : host->timeout;
+	sd_wr(host, timeout_reg, host->cur_timeout);
 	/* start the transaction */
 	sd_wr(host, start_reg, 1);
 	sd_irq_en(host, (host->int_en & ~SD_CARD_RW_END) | SD_CARD_RESP_END);
 	/* the host's own timeouts are a second of the card's clock; this is for what they do not cover */
-	mod_timer(&host->watchdog, jiffies + 5 * HZ);
+	mod_timer(&host->watchdog, jiffies + 10 * HZ);
 }
 
 /* The host did not finish the request: stop its engines and fail the request, so that the core tries again. */
@@ -305,7 +315,7 @@ static void lowrisc_sd_watchdog(struct timer_list *t)
 		dev_err(&host->pdev->dev,
 			"no end to cmd %u arg %08x%s: status %08x, waited %u/%u of %u clocks, transfer count %u, interrupts %x of %x\n",
 			mrq->cmd->opcode, mrq->cmd->arg, mrq->data ? (host->dma ? " (data by DMA)" : " (data in the buffer)") : "",
-			sd_rd(host, status_resp), sd_rd(host, wait_resp), sd_rd(host, data_wait_resp), host->timeout,
+			sd_rd(host, status_resp), sd_rd(host, wait_resp), sd_rd(host, data_wait_resp), host->cur_timeout,
 			sd_rd(host, trans_cnt_resp), sd_rd(host, irq_stat_resp), host->int_en);
 		sd_irq_en(host, host->int_en & ~(SD_CARD_RESP_END | SD_CARD_RW_END));
 		sd_reset(host, 0, 1, 0, 0);
