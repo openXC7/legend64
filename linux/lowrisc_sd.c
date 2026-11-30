@@ -60,6 +60,7 @@ struct lowrisc_sd_host {
 	u32 timeout;			/* SD clocks */
 	int irq;
 	int int_en, width_setting;
+	struct timer_list watchdog;	/* a request the host never finishes */
 	bool dma;			/* the current data request is mapped for DMA */
 	u32 dma_addr;			/* and where */
 };
@@ -115,6 +116,7 @@ static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 {
 	struct mmc_request *mrq = host->mrq;
 
+	timer_delete(&host->watchdog);
 	if (host->dma) {
 		dma_unmap_sg(&host->pdev->dev, mrq->data->sg, 1, mmc_get_dma_dir(mrq->data));
 		host->dma = false;
@@ -189,6 +191,8 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		data->error = -ETIMEDOUT;
 	else if ((data->flags & MMC_DATA_READ) && host->width_setting && !(status & ST_DATA_CRC_OK))
 		data->error = -EILSEQ;	/* (the flag is the four lines' together: it says nothing on one line) */
+	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) >= host->timeout)
+		data->error = -ETIMEDOUT;	/* the card did not acknowledge a block, or stayed busy */
 	if (!data->error && (data->flags & MMC_DATA_READ) && !host->dma) {
 		static u8 bounce[LOWRISC_SD_BUF_SIZE] __aligned(8);
 		size_t i;
@@ -284,6 +288,35 @@ static void lowrisc_sd_start_cmd(struct lowrisc_sd_host *host, struct mmc_comman
 	/* start the transaction */
 	sd_wr(host, start_reg, 1);
 	sd_irq_en(host, (host->int_en & ~SD_CARD_RW_END) | SD_CARD_RESP_END);
+	/* the host's own timeouts are a second of the card's clock; this is for what they do not cover */
+	mod_timer(&host->watchdog, jiffies + 5 * HZ);
+}
+
+/* The host did not finish the request: stop its engines and fail the request, so that the core tries again. */
+static void lowrisc_sd_watchdog(struct timer_list *t)
+{
+	struct lowrisc_sd_host *host = timer_container_of(host, t, watchdog);
+	unsigned long flags;
+
+	spin_lock_irqsave(&host->lock, flags);
+	if (host->mrq) {
+		struct mmc_request *mrq = host->mrq;
+
+		dev_err(&host->pdev->dev,
+			"no end to cmd %u arg %08x%s: status %08x, waited %u/%u of %u clocks, transfer count %u, interrupts %x of %x\n",
+			mrq->cmd->opcode, mrq->cmd->arg, mrq->data ? (host->dma ? " (data by DMA)" : " (data in the buffer)") : "",
+			sd_rd(host, status_resp), sd_rd(host, wait_resp), sd_rd(host, data_wait_resp), host->timeout,
+			sd_rd(host, trans_cnt_resp), sd_rd(host, irq_stat_resp), host->int_en);
+		sd_irq_en(host, host->int_en & ~(SD_CARD_RESP_END | SD_CARD_RW_END));
+		sd_reset(host, 0, 1, 0, 0);
+		mrq->cmd->error = -ETIMEDOUT;
+		if (mrq->data) {
+			mrq->data->error = -ETIMEDOUT;
+			mrq->data->bytes_xfered = 0;
+		}
+		lowrisc_sd_finish_request(host);
+	}
+	spin_unlock_irqrestore(&host->lock, flags);
 }
 
 static void lowrisc_sd_start_data(struct lowrisc_sd_host *host, struct mmc_data *data)
@@ -391,6 +424,7 @@ static int lowrisc_sd_probe(struct platform_device *pdev)
 	host->pdev = pdev;
 	platform_set_drvdata(pdev, host);
 	spin_lock_init(&host->lock);
+	timer_setup(&host->watchdog, lowrisc_sd_watchdog, 0);
 
 	host->ioaddr = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(host->ioaddr))
@@ -448,6 +482,7 @@ static void lowrisc_sd_remove(struct platform_device *pdev)
 	struct lowrisc_sd_host *host = platform_get_drvdata(pdev);
 
 	mmc_remove_host(host->mmc);
+	timer_delete_sync(&host->watchdog);
 	sd_irq_en(host, 0);
 	sd_reset(host, 0, 0, 0, 0);
 }

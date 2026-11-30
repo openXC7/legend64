@@ -194,6 +194,7 @@ begin: FSM_OUT
                 rd <= 0;
                 // measure the loop delay with the start bit (the bus is idle high before it)
                 if (transf_cnt_o == 0) begin
+                    wait_reg_o <= 0;
                     lat_cnt <= 0;
                     lat_run <= 1;
                 end else if (lat_run) begin
@@ -262,6 +263,14 @@ begin: FSM_OUT
                     // has come back, so only look from then on (the card leaves two clocks after the end bit)
                     if (!DAT_dat_reg[0] && transf_cnt_o >= data_cycles + 16 + lat_cnt)
                         state <= WRITE_CRC;
+                    // (local change) a card that does not acknowledge the block: give up, as a read does, and
+                    // say so (wait_reg_o at the timeout, the CRC flag clear); the count must not wrap meanwhile
+                    else if (wait_reg_o >= timeout_i) begin
+                        crc_bad <= 1;
+                        state <= FINISH;
+                    end
+                    wait_reg_o <= wait_reg_o + 1;
+                    if (&transf_cnt_o) transf_cnt_o <= transf_cnt_o;
                 end
             end
              WRITE_CRC: begin /* get write ack */
@@ -274,6 +283,12 @@ begin: FSM_OUT
             end
              WRITE_BUSY: begin /* wait for write completion */
                 busy_int <= !DAT_dat_reg[0];
+                // (local change) a card that stays busy: the same
+                wait_reg_o <= wait_reg_o + 1;
+                if (busy_int && wait_reg_o >= timeout_i) begin
+                    crc_bad <= 1;
+                    state <= FINISH;
+                end else
                 if (!busy_int) begin
                   if (blk_left > 1) begin
                     blk_left <= blk_left - 1;
