@@ -135,6 +135,7 @@ module tb #(
 
   // ---------------------------------------------------------------- console
   int    prompts = 0;
+  string payload_line = "";           // +sdboot: what the program started from the card says
   string line = "";
   always @(posedge clk) if (dut.u_uart.wr_thr) $write("%c", dut.u_uart.wdata);
   always @(posedge clk) if (dut.u_uart.wr_thr && dut.u_uart.wdata != 8'h0d) begin
@@ -147,6 +148,7 @@ module tb #(
     if (line == $sformatf("  SD blocks 0..39 by DMA: checksum %08x, memory round them untouched, as the buffer read them", sd_sum40())) sd_sum40_seen = 1;
     if (line == "  SD host registers and buffer: OK, interrupt OK, no card in the slot") sd_nocard = 1;
     if (line == "> ") prompts++;
+    if (line.len() > 8 && line.substr(0, 7) == "payload:") payload_line = line;
   end
   task automatic send(input logic [7:0] c);
     uart_rx = 0; #(BIT);
@@ -159,6 +161,15 @@ module tb #(
     repeat (20) @(posedge clk);
     rst <= 0;
     wait (prompts == 1);
+    if ($test$plusargs("sdboot")) begin         // +sdboot: 's' -- the system on the card (+sdimg=<an image from tb/mkfatimg.py>) is started
+      #(20 * BIT) send("s");
+      wait (payload_line.len() > 60);
+      #(400 * BIT);
+      $display("");
+      $display("@@ sdboot: %s", payload_line);
+      $display("@@ sd card: %0d commands, %0d with a bad CRC, %0d unknown, %0d blocks read, %0d written; lines driven by both for %0d clocks", sd.n_cmd, sd.n_cmd_crc, sd.n_unknown, sd.n_rd_blocks, sd.n_wr_blocks, sd_both);
+      $finish;
+    end
     #(20 * BIT) send("c");
     wait (prompts == 2);
     if (s_cd_n) begin        // (+nosd: the monitor is to say so and leave the lines alone)

@@ -20,6 +20,7 @@ enum { LSD_NONE = 0, LSD_SHORT = 1, LSD_LONG = 3, LSD_DATA = 4, LSD_WRITE = 8, L
 enum { LSD_ST_DATA_CRC_OK = 1 << 5, LSD_ST_CRC_OK = 1 << 6, LSD_ST_INDEX_OK = 1 << 7, LSD_ST_CMD_END = 1 << 8, LSD_ST_DATA_END = 1 << 10 };
 #define PLIC(o)      REG32(0x0c000000UL + (o))
 static int sd_hc;                          // the card takes block numbers (else byte addresses)
+static int sd_ready;                       // the card has been initialised and switched to four data lines (sd_start)
 static uint32_t sd_rca, sd_wide, sd_tmo_clocks, sd_r[4];
 static uint64_t sd_dma;                    // the next data command's place in main memory (0: the buffer)
 #define LSD_MEM      (DDR_BASE + DDR_SIZE - 0x8000)                /* for the DMA test: 20 KiB and a guard each side */
@@ -117,6 +118,7 @@ static uint32_t sd_sum(const volatile uint8_t *p, int n) { uint32_t s = 0; while
 #endif
 static int sd_report(void) {
   int e, ok = 0;
+  sd_ready = 0;
   LSD(lsd_arg) = 0xdeadbeef;
   int reg_ok = LSD(16 + lsd_arg) == 0xdeadbeef;
   LSD(lsd_arg) = 0x12345678;
@@ -210,3 +212,143 @@ static void sd_write_test(void) {
   puts_("  SD write test: "); if (bad) { putdec(bad); puts_(" bytes differ: FAILED\n"); } else puts_("OK\n");
 }
 #endif
+
+// ---------------------------------------------------------------- starting a system from the card
+// 's', and by itself before the network is tried: the first FAT partition of the card (FAT16 or FAT32, 512-byte
+// sectors) is looked in for the directory LEGEND64 and in it the three files a system is started from, by their
+// 8.3 names:  FW_JUMP.BIN (OpenSBI, to 0x8000_0000)  IMAGE (the kernel, to 0x8020_0000)  LEGEND64.DTB (the
+// device tree, to 0x8600_0000) -- what the network boot loads, at the same addresses. They are taken as a
+// system if the kernel has a RISC-V Image header and the device tree its magic number; then OpenSBI is jumped
+// to with the device tree's address. Nothing is written. The directory and the allocation table are read a
+// sector at a time through the host's buffer, the files by DMA straight to where they go.
+static int sd_read_buf(uint32_t lba) {     // one sector into the host's buffer
+  sd_dma = 0;
+  return sd_cmd(17, sd_hc ? lba : lba * 512, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512);
+}
+static int sd_read_mem(uint32_t lba, uint32_t n, uint64_t dest) {    // n sectors to main memory
+  while (n) {
+    uint32_t c = n > 1024 ? 1024 : n;
+    int e;
+    sd_dma = dest;
+    if (c == 1) e = sd_cmd(17, sd_hc ? lba : lba * 512, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512);
+    else { e = sd_cmd(18, sd_hc ? lba : lba * 512, LSD_SHORT | LSD_DATA | LSD_READ, c, 512); sd_cmd(12, 0, LSD_SHORT, 0, 0); }
+    if (e) return e;
+    lba += c; n -= c; dest += 512UL * c;
+  }
+  return 0;
+}
+static int sd_start(void) {
+  int e;
+  if (sd_ready) return 1;
+  if (LSD(lsd_detect) & 1) return 0;
+  if (!sd_init()) return 0;
+  sd_clock(SD_FAST_HZ);
+  if ((e = sd_acmd(6, 2, LSD_SHORT, 0, 0))) return sd_fail("ACMD6", e);
+  sd_wide = LSD_WIDE;
+  return sd_ready = 1;
+}
+static struct { uint32_t fat, data, root, root_secs, spc, fat32, clusters, cached; } fs;
+static uint8_t fat_sec[512];
+static uint16_t b16(int o) { return LSD_BUF[o] | LSD_BUF[o + 1] << 8; }
+static uint32_t b32(int o) { return b16(o) | (uint32_t)b16(o + 2) << 16; }
+static int fat_mount(void) {
+  uint32_t start = 0, fatsz, total;
+  int p;
+  if (sd_read_buf(0)) return 0;
+  if (b16(510) != 0xaa55) return 0;
+  for (p = 0; p < 4; p++) {
+    uint8_t t = LSD_BUF[446 + 16 * p + 4];
+    if (t == 0x01 || t == 0x04 || t == 0x06 || t == 0x0b || t == 0x0c || t == 0x0e) { start = b32(446 + 16 * p + 8); break; }
+  }
+  if (p == 4) return 0;
+  if (sd_read_buf(start) || b16(510) != 0xaa55 || b16(11) != 512 || !LSD_BUF[13]) return 0;
+  fs.spc = LSD_BUF[13];
+  fatsz = b16(22) ? b16(22) : b32(36);
+  total = b16(19) ? b16(19) : b32(32);
+  fs.fat = start + b16(14);
+  fs.root_secs = (b16(17) * 32 + 511) / 512;
+  fs.root = fs.fat + LSD_BUF[16] * fatsz;                // (FAT16: the root directory's first sector)
+  fs.data = fs.root + fs.root_secs;
+  fs.clusters = (start + total - fs.data) / fs.spc;
+  if (fs.clusters < 4085) return 0;                      // (FAT12: not read)
+  fs.fat32 = fs.clusters >= 65525;
+  if (fs.fat32) fs.root = b32(44);                       // (FAT32: the root directory's first cluster)
+  fs.cached = 0xffffffff;
+  return 1;
+}
+static uint32_t fat_next(uint32_t cl) {                 // the cluster after cl in its chain, or 0 at the end
+  uint32_t sec = fs.fat + (fs.fat32 ? cl / 128 : cl / 256), v;
+  if (sec != fs.cached) {
+    if (sd_read_buf(sec)) return 0;
+    for (int i = 0; i < 512; i++) fat_sec[i] = LSD_BUF[i];
+    fs.cached = sec;
+  }
+  if (fs.fat32) { const uint8_t *q = fat_sec + 4 * (cl % 128); v = rdle32(q) & 0x0fffffff; return v >= 0x0ffffff8 || v < 2 ? 0 : v; }
+  v = fat_sec[2 * (cl % 256)] | fat_sec[2 * (cl % 256) + 1] << 8;
+  return v >= 0xfff8 || v < 2 ? 0 : v;
+}
+// the entry `name` (11 characters, as on the disk) of the directory that begins at cluster `dir` (0: the root):
+// its first cluster and its length; 0 if it is not there
+static int fat_find(uint32_t dir, const char *name, uint32_t *cluster, uint32_t *size) {
+  int fixed = !dir && !fs.fat32;                         // FAT16's root directory: a run of sectors
+  uint32_t cl = dir ? dir : fs.root, sec = fixed ? fs.root : fs.data + (cl - 2) * fs.spc, left = fixed ? fs.root_secs : fs.spc;
+  for (;;) {
+    if (sd_read_buf(sec)) return 0;
+    for (int o = 0; o < 512; o += 32) {
+      int same = 1;
+      if (LSD_BUF[o] == 0) return 0;                     // the end of the directory
+      if (LSD_BUF[o] == 0xe5 || (LSD_BUF[o + 11] & 0x0f) == 0x0f || (LSD_BUF[o + 11] & 0x08)) continue;   // deleted, a long name's part, the label
+      for (int i = 0; i < 11; i++) if (LSD_BUF[o + i] != (uint8_t)name[i]) same = 0;
+      if (same) { *cluster = b16(o + 26) | (fs.fat32 ? (uint32_t)b16(o + 20) << 16 : 0); *size = b32(o + 28); return 1; }
+    }
+    sec++;
+    if (--left) continue;
+    if (fixed || !(cl = fat_next(cl))) return 0;
+    sec = fs.data + (cl - 2) * fs.spc; left = fs.spc;
+  }
+}
+// a file's `size` bytes from its first cluster to main memory at dest (whole sectors are written); runs of
+// clusters that follow one another on the card go in one transfer
+static int fat_load(uint32_t cl, uint32_t size, uint64_t dest) {
+  uint32_t secs = (size + 511) / 512;
+  while (secs) {
+    uint32_t first = cl, n = 1, next, want;
+    if (cl < 2 || cl >= fs.clusters + 2) return 0;
+    while ((next = fat_next(cl)) == cl + 1 && n * fs.spc < secs) { cl = next; n++; }
+    want = n * fs.spc < secs ? n * fs.spc : secs;
+    if (sd_read_mem(fs.data + (first - 2) * fs.spc, want, dest)) return 0;
+    dest += 512UL * want; secs -= want;
+    cl = next;
+    if (secs && !cl) return 0;                           // the chain ends before the length does
+  }
+  return 1;
+}
+#define SDB_SBI  0x80000000UL
+#define SDB_KRN  0x80200000UL
+#define SDB_DTB  0x86000000UL
+// 1: a system is in memory (boot_entry and boot_arg are set); 0: there is none on the card (why, if `say`)
+static int sd_boot(int say) {
+  static const struct { const char *name; const char *shown; uint64_t addr; uint32_t max; } f[3] = {
+    { "FW_JUMP BIN", "fw_jump.bin", SDB_SBI, SDB_KRN - SDB_SBI }, { "IMAGE      ", "Image", SDB_KRN, SDB_DTB - SDB_KRN }, { "LEGEND64DTB", "legend64.dtb", SDB_DTB, 0x100000 } };
+  uint32_t dir, cl[3], sz[3], x;
+  if (!sd_start()) { if (say) puts_("  SD: no card to start from\n"); return 0; }
+  if (!fat_mount()) { if (say) puts_("  SD: no FAT16 or FAT32 partition on the card\n"); return 0; }
+  if (!fat_find(0, "LEGEND64   ", &dir, &x)) { if (say) puts_("  SD: no directory LEGEND64 in the FAT partition\n"); return 0; }
+  for (int i = 0; i < 3; i++)
+    if (!fat_find(dir, f[i].name, &cl[i], &sz[i]) || !sz[i] || sz[i] > f[i].max) {
+      if (say) { puts_("  SD: LEGEND64/"); puts_(f[i].shown); puts_(" is not there (or is empty, or too long)\n"); }
+      return 0;
+    }
+  puts_("  SD: loading");
+  for (int i = 0; i < 3; i++) {
+    puts_(i ? ", " : " "); puts_(f[i].shown); puts_(" ("); putdec(sz[i]); puts_(" bytes)");
+    if (!fat_load(cl[i], sz[i], f[i].addr)) { puts_(": READ FAILED\n"); return 0; }
+  }
+  putch('\n');
+  // a kernel: the RISC-V Image header's magic "RSC\x05" at 0x38; a device tree: d00dfeed, big-endian
+  if (REG32(SDB_KRN + 0x38) != 0x05435352) { puts_("  SD: LEGEND64/Image is not a RISC-V kernel image: not started\n"); return 0; }
+  if (REG32(SDB_DTB) != 0xedfe0dd0) { puts_("  SD: LEGEND64/legend64.dtb is not a device tree: not started\n"); return 0; }
+  boot_entry = (void (*)(uint64_t, uint64_t))SDB_SBI;
+  boot_arg = SDB_DTB;
+  return 1;
+}

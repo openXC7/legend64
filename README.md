@@ -27,6 +27,12 @@ the card and memory through the port into the cache that the Ethernet MAC uses, 
 with the SD clock held while each word is on its way. The monitor and the Linux driver both use it; the
 buffer remains for the monitor's first reads and for memory that is not on a four-byte boundary.
 
+Starting from the card: after its self-test the monitor looks in the card's first FAT partition (FAT16 or
+FAT32) for the directory `LEGEND64` with `FW_JUMP.BIN` (OpenSBI), `IMAGE` (the kernel) and `LEGEND64.DTB` (the
+device tree), loads them where the network boot would and starts them if the kernel and the device tree look
+like what they should be; else it goes on to the network. `s` at the prompt does the same by hand.
+`tb/mkfatimg.py` makes a card image for the simulation (`sd_tb +sdboot +sdimg=<image>`).
+
 What differs from `periph_soc.sv`:
 
 * The SD clock is the system clock divided (as `sd_clock_divider`, with a way to hold it), not a clock
