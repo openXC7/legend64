@@ -167,7 +167,16 @@ static int sd_report(void) {
           if ((e = sd_cmd(18, 0, LSD_SHORT | LSD_DATA | LSD_READ, 40, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) { if (e) sd_fail("blocks 0..39 by DMA", e); ok = !e; }
           if (!e) {
             for (int i = 0; i < 256; i++) if (m[i] != 0x5a || m[256 + n + i] != 0x5a) clean = 0;
+            // against the same blocks read one at a time through the buffer (not in the simulation's monitor:
+            // there the testbench compares the checksum with the card's)
+#ifndef SD_WRITE_TEST
+            for (int b = 0; b < 40 && !e; b++) {
+              if ((e = sd_cmd(17, sd_hc ? b : b * 512, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512))) { sd_fail("a block of 0..39", e); break; }
+              for (int i = 0; i < 512; i++) if (m[256 + 512 * b + i] != LSD_BUF[i]) same = 0;
+            }
+#else
             for (int i = 0; i < 4096; i++) if (m[256 + i] != LSD_BUF[i]) same = 0;
+#endif
             puts_("  SD blocks 0..39 by DMA: checksum "); puthex(sd_sum(m + 256, n), 8);
             puts_(clean ? ", memory round them untouched" : ", THE MEMORY ROUND THEM WAS CHANGED");
             puts_(same ? ", as the buffer read them\n" : ", NOT AS THE BUFFER READ THEM\n");

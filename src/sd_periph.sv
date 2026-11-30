@@ -28,7 +28,11 @@
 //     had, with a way to hold it) and not a clock generator reprogrammed through register 1 and register 10:
 //     register 1 is the divider, and the driver needs no table of generator settings for the board's clock.
 //   * the card's lines are taken through two flip-flops on the system clock (the SD clock is derived from it)
-//     where periph_soc.sv has a majority filter on a 200 MHz clock.
+//     and then kept at each rising edge of the SD clock, where periph_soc.sv has a majority filter on a
+//     200 MHz clock: the controller, which takes them at the falling edge, then sees each bit the card sent
+//     exactly one SD clock late, whatever the delay through the level shifter is. Taken straight from the
+//     flip-flops they arrived about when the controller looked: a bit was sometimes seen twice or not at all
+//     (on the board: CRC errors, and blocks of a multiple-block read begun early).
 //   * the data lines are driven high while command 0 is sent: the VC707's slot is behind an auto-direction
 //     level shifter (TXB0108) which holds whatever level its lines last had, and a card that sees DAT3 low at
 //     command 0 goes to SPI mode and answers no command after it.
@@ -124,8 +128,8 @@ module sd_periph (
 
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
    // (and held low while a word of a DMA transfer is on its way: sd_hold, below)
-   wire        sd_clk, sd_hold;
-   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_CLK(sd_clk));
+   wire        sd_clk, sd_hold, sd_rise;
+   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_CLK(sd_clk), .RISE(sd_rise));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -150,11 +154,15 @@ module sd_periph (
    // ---- the card's lines in
    reg [1:0]   cmd_sync;
    reg [3:0]   dat_sync0, dat_sync1;
+   reg         cmd_cap;
+   reg [3:0]   dat_cap;
    always @(posedge clk)
      begin
         cmd_sync  <= {cmd_sync[0], sd_cmd_i};
         dat_sync0 <= sd_dat_i;
         dat_sync1 <= dat_sync0;
+        // what the card sent on the SD clock that is ending, for the controller to take in the one beginning
+        if (sd_rise) begin cmd_cap <= cmd_sync[1]; dat_cap <= dat_sync1; end
      end
 
    // ---- the controller
@@ -184,8 +192,8 @@ module sd_periph (
        .sd_blkcnt_i(sd_blkcnt),
        .sd_blksize_i(sd_blksize),
        .sd_data_i  (data_out_tx),
-       .sd_dat_to_host(dat_sync1),
-       .sd_cmd_to_host(cmd_sync[1]),
+       .sd_dat_to_host(dat_cap),
+       .sd_cmd_to_host(cmd_cap),
        .finish_cmd_o(sd_cmd_finish),
        .finish_data_o(sd_data_finish),
        .response0_o(sd_cmd_response[38:7]),
@@ -362,11 +370,13 @@ module sd_periph_clk (
     input  wire [7:0] DIVIDER,
     input  wire       RST,
     input  wire       HOLD,
-    output wire       SD_CLK
+    output wire       SD_CLK,
+    output wire       RISE       // the clock rises at the end of this cycle of CLK
 );
    reg [7:0] ClockDiv;
    reg       SD_CLK_O;
    BUFG SD_CLK_buf_inst (.O(SD_CLK), .I(SD_CLK_O));
+   assign RISE = !RST && ClockDiv == DIVIDER && !SD_CLK_O && !HOLD;
    always @(posedge CLK or posedge RST)
      if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; end
      else if (ClockDiv == DIVIDER)
