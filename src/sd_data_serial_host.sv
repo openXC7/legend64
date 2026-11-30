@@ -101,6 +101,7 @@ parameter FINISH     = 8'b01000000;
 parameter NEXT_BLK   = 8'b10000000;   // between the blocks of a multi-block write (local change, see README)
 reg [`BLKCNT_W-1:0] blk_left;
 reg crc_bad;
+reg [3:0] idle_cnt;   // clocks DAT0 has been high in WRITE_BUSY
 reg [7:0] lat_cnt;   // clocks from driving the start bit to seeing it come back on DAT0: the board's pad and synchroniser delay
 reg lat_run;
 reg [2:0] crc_status;
@@ -278,18 +279,27 @@ begin: FSM_OUT
                 crc_status <= crc_status + 3'h1;
                 crc_s[3-crc_status[1:0]] <= DAT_dat_reg[0];                
                 busy_int <= 1;
+                idle_cnt <= 0;
                 if (crc_status == 3)
                   state <= WRITE_BUSY;
             end
              WRITE_BUSY: begin /* wait for write completion */
                 busy_int <= !DAT_dat_reg[0];
-                // (local change) a card that stays busy: the same
+                // (local change) The card is done when DAT0 has been high for 12 clocks together, not at the
+                // first high seen: where this state begins against the card's answer depends on the delay
+                // through the pads, the answer ends with a high bit, and a card may take a clock or two more
+                // before it pulls the line low as busy. Taken at the first high, the next block (or the end
+                // of the transfer) came while the card was still busy: it missed that block and every one
+                // after it, and the host waited for an acknowledgement that never came. A card that stays
+                // busy is given up on, as above.
                 wait_reg_o <= wait_reg_o + 1;
-                if (busy_int && wait_reg_o >= timeout_i) begin
+                if (!DAT_dat_reg[0]) idle_cnt <= 0;
+                else if (idle_cnt != 4'd12) idle_cnt <= idle_cnt + 4'd1;
+                if (wait_reg_o >= timeout_i) begin
                     crc_bad <= 1;
                     state <= FINISH;
                 end else
-                if (!busy_int) begin
+                if (idle_cnt == 4'd12) begin
                   if (blk_left > 1) begin
                     blk_left <= blk_left - 1;
                     state <= NEXT_BLK;
