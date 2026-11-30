@@ -1,0 +1,177 @@
+// See LICENSE for license details.
+// The VC707's SD slot from legend64's boot monitor, through lowRISC's SD host (src/main/verilog/sd_top.sv in
+// board/vc707/src/sd_periph.sv), for judging the hardware before Linux has it. The sequences are those of
+// lowRISC's bare-metal driver (bare_metal/examples/drivers/mmc/lowrisc_mmc.c); the register numbers are its
+// (arch/riscv/include/asm/lowrisc-sdhi.h), except that register 1 is a clock divider here.
+// sd_report() ('c') writes nothing to the card: the registers, the interrupt line, the card's initialisation
+// (CMD0, 8, ACMD41, CMD2, 3, 9, 7), its SCR over one data line and block 0 over four, then eight blocks in one
+// transfer. With -DSD_WRITE_TEST (the simulation's monitor only) 'C' also writes blocks 100 and 200..203 and
+// reads them back.
+#define LSD_BASE     0x40008000UL
+#define LSD(n)       REG64(LSD_BASE + 8 * (n))
+#define LSD_BUF      ((volatile uint8_t *)(LSD_BASE + 0x4000))      /* 4 KiB: eight blocks */
+enum { lsd_align, lsd_div, lsd_arg, lsd_cmd, lsd_setting, lsd_start, lsd_reset, lsd_blkcnt, lsd_blksize, lsd_timeout,
+       lsd_irq_en = 11, lsd_led = 15 };
+enum { lsd_resp0, lsd_resp1, lsd_resp2, lsd_resp3, lsd_wait, lsd_status, lsd_packet0, lsd_packet1, lsd_data_wait,
+       lsd_trans_cnt, lsd_detect = 12, lsd_xfr_addr, lsd_irq_stat };
+enum { LSD_NONE = 0, LSD_SHORT = 1, LSD_LONG = 3, LSD_DATA = 4, LSD_WRITE = 8, LSD_READ = 0x10, LSD_WIDE = 0x20 };
+enum { LSD_ST_DATA_CRC_OK = 1 << 5, LSD_ST_CRC_OK = 1 << 6, LSD_ST_INDEX_OK = 1 << 7, LSD_ST_CMD_END = 1 << 8, LSD_ST_DATA_END = 1 << 10 };
+#define PLIC(o)      REG32(0x0c000000UL + (o))
+static int sd_hc;                          // the card takes block numbers (else byte addresses)
+static uint32_t sd_rca, sd_wide, sd_tmo_clocks, sd_r[4];
+
+// the SD clock: the system clock / (2 * (n + 1)), not above hz
+static uint32_t sd_clock(uint32_t hz) {
+  uint32_t n = (CLOCK_HZ + 2 * hz - 1) / (2 * hz);
+  n = n ? n - 1 : 0; if (n > 255) n = 255;
+  LSD(lsd_div) = n;
+  sd_tmo_clocks = CLOCK_HZ / (2 * (n + 1)) / 2;      // half a second of SD clocks
+  return CLOCK_HZ / (2 * (n + 1));
+}
+static void sd_idle(void) { LSD(lsd_reset) = 5; LSD(lsd_start) = 0; LSD(lsd_reset) = 7; }
+// 0, or what went wrong: 1 no answer, 2 the answer's CRC, 0x10 the data did not end, 0x20 the data's CRC
+// (the host's "index ok" flag is only right for a long answer, and lowRISC's drivers do not look at it)
+static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uint32_t blksize) {
+  int e = 0;
+  uint32_t st;
+  // the command engine leaves its last command when it has seen "start" low for an SD clock: wait for that
+  LSD(lsd_start) = 0;
+  for (uint64_t t0 = MTIME; LSD(lsd_status) & LSD_ST_CMD_END; ) if (MTIME - t0 > CLOCK_HZ / 100) break;
+  LSD(lsd_reset) = 5;                       // the clock on, the command engine out of reset, the data engine in
+  LSD(lsd_align) = 0; LSD(lsd_arg) = arg; LSD(lsd_cmd) = cmd;
+  LSD(lsd_setting) = how | ((how & LSD_DATA) ? sd_wide : 0);
+  if (how & LSD_DATA) { LSD(lsd_blkcnt) = blocks; LSD(lsd_blksize) = blksize; }
+  LSD(lsd_start) = 0;
+  LSD(lsd_reset) = 7;
+  LSD(lsd_timeout) = sd_tmo_clocks;
+  LSD(lsd_start) = 1;
+  for (uint64_t t0 = MTIME; !((st = LSD(lsd_status)) & LSD_ST_CMD_END); ) if (MTIME - t0 > CLOCK_HZ) { e = 1; break; }
+  if (!e && (how & 3)) {
+    if (LSD(lsd_wait) >= sd_tmo_clocks) e = 1;
+    else if (!(st & LSD_ST_CRC_OK) && cmd != 41 && !(how == LSD_LONG)) e = 2;
+  }
+  for (int i = 0; i < 4; i++) sd_r[i] = LSD(lsd_resp0 + i);
+  if (!e && (how & LSD_DATA)) {
+    for (uint64_t t0 = MTIME; !((st = LSD(lsd_status)) & LSD_ST_DATA_END); ) if (MTIME - t0 > 2 * (uint64_t)CLOCK_HZ) { e = 0x10; break; }
+    if (!e && LSD(lsd_data_wait) >= sd_tmo_clocks) e = 0x10;
+    // the host's "data CRC ok" is the four lines' together after a read: it says nothing of a read on one line
+    // (three lines carry no CRC) or of a write (the card's CRC status is not in the status register)
+    else if (!e && (how & LSD_READ) && sd_wide && !(st & LSD_ST_DATA_CRC_OK)) e = 0x20;
+  }
+  sd_idle();
+  return e;
+}
+#define SD_RSP (sd_r[0])                   /* a short response's 32 bits */
+static uint32_t sd_long(int i) { return i == 3 ? sd_r[0] << 8 : sd_r[3 - i] << 8 | sd_r[2 - i] >> 24; }   // 0: bits 127:96 ... 3: bits 31:8
+static int sd_acmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uint32_t blksize) {
+  int e = sd_cmd(55, sd_rca << 16, LSD_SHORT, 0, 0);
+  return e ? e : sd_cmd(cmd, arg, how, blocks, blksize);
+}
+static int sd_fail(const char *what, int e) {
+  puts_("  SD "); puts_(what); puts_(": FAILED (");
+  puts_(e & 1 ? "no answer" : e & 2 ? "the answer's CRC" : e & 0x10 ? "no data" : "the data's CRC");
+  puts_(", status "); puthex(LSD(lsd_status), 8); puts_(", waited "); putdec(LSD(lsd_wait)); puts_(" / "); putdec(LSD(lsd_data_wait));
+  puts_(" clocks, transferred "); putdec(LSD(lsd_trans_cnt)); puts_(")\n");
+  return 0;
+}
+static int sd_init(void) {
+  int e, n;
+  uint32_t r[4];
+  sd_rca = 0; sd_hc = 0; sd_wide = 0;
+  LSD(lsd_reset) = 0; wait_ms(1);
+  puts_("  SD clock "); putdec(sd_clock(400000)); puts_(" Hz");
+  LSD(lsd_reset) = 4; wait_ms(2);                               // the clock alone, for more than 74 periods
+  sd_cmd(0, 0, LSD_NONE, 0, 0);
+  int v2 = !sd_cmd(8, 0x1aa, LSD_SHORT, 0, 0) && (SD_RSP & 0xfff) == 0x1aa;
+  for (n = 1; ; n++) {
+    if ((e = sd_acmd(41, 0x00ff8000 | (v2 ? 1u << 30 : 0), LSD_SHORT, 0, 0))) { putch('\n'); return sd_fail("ACMD41", e); }
+    if (SD_RSP >> 31) break;
+    if (n == 1000) { puts_("\n  SD: the card stays busy (OCR "); puthex(SD_RSP, 8); puts_(")\n"); return 0; }
+    wait_ms(1);
+  }
+  sd_hc = (SD_RSP >> 30) & 1;
+  puts_("; card: OCR "); puthex(SD_RSP, 8); puts_(sd_hc ? " (block addressed" : " (byte addressed");
+  puts_(v2 ? ", answers CMD8), ready after " : ", no CMD8), ready after "); putdec(n); puts_(n == 1 ? " try\n" : " tries\n");
+  if ((e = sd_cmd(2, 0, LSD_LONG, 0, 0))) return sd_fail("CMD2", e);
+  puts_("  CID "); for (int i = 0; i < 4; i++) puthex(sd_long(i), 8);
+  if ((e = sd_cmd(3, 0, LSD_SHORT, 0, 0))) return sd_fail("CMD3", e);
+  sd_rca = SD_RSP >> 16;
+  if ((e = sd_cmd(9, sd_rca << 16, LSD_LONG, 0, 0))) return sd_fail("CMD9", e);
+  for (int i = 0; i < 4; i++) r[i] = sd_long(i);
+  puts_("\n  CSD "); for (int i = 0; i < 4; i++) puthex(r[i], 8);
+  uint64_t blocks = (r[0] >> 30) == 1 ? ((uint64_t)((r[1] & 0x3f) << 16 | r[2] >> 16) + 1) << 10
+                  : (uint64_t)(((r[1] & 0x3ff) << 2 | r[2] >> 30) + 1) << (((r[2] >> 15) & 7) + 2 + ((r[1] >> 16) & 15) - 9);
+  puts_(": "); putdec(blocks); puts_(" blocks, "); putsize(blocks << 9); puts_(", RCA "); puthex(sd_rca, 4); putch('\n');
+  if ((e = sd_cmd(7, sd_rca << 16, LSD_SHORT, 0, 0))) return sd_fail("CMD7", e);
+  return 1;
+}
+static uint32_t sd_sum(const volatile uint8_t *p, int n) { uint32_t s = 0; while (n--) s = s * 31 + *p++; return s; }
+#ifndef SD_FAST_HZ
+#define SD_FAST_HZ 6250000                 /* the clock for data, once the card is known */
+#endif
+static int sd_report(void) {
+  int e, ok = 0;
+  LSD(lsd_arg) = 0xdeadbeef;
+  int reg_ok = LSD(16 + lsd_arg) == 0xdeadbeef;
+  LSD(lsd_arg) = 0x12345678;
+  reg_ok &= LSD(16 + lsd_arg) == 0x12345678 && LSD(31) == 0xdeadbeef;
+  for (int i = 0; i < 16; i++) LSD_BUF[4080 + i] = 0x30 + i;
+  for (int i = 0; i < 16; i++) reg_ok &= LSD_BUF[4080 + i] == 0x30 + i;
+  puts_("  SD host registers and buffer: "); puts_(reg_ok ? "OK" : "FAILED");
+  // the interrupt line: "card present" is a level; through the PLIC (source 4)
+  LSD(lsd_irq_en) = LSD(lsd_detect) & 1 ? 4 : 8; PLIC(4 * 4) = 1; PLIC(0x2000) = 1 << 4;
+  wait_ms(1);
+  uint32_t claim = PLIC(0x200004);
+  LSD(lsd_irq_en) = 0; PLIC(0x200004) = claim; PLIC(0x2000) = 0; PLIC(4 * 4) = 0;
+  puts_(claim == 4 ? ", interrupt OK" : ", interrupt FAILED");
+  puts_(LSD(lsd_detect) & 1 ? ", no card in the slot\n" : ", a card is in the slot\n");
+  if (LSD(lsd_detect) & 1) return 0;
+  if (sd_init()) {
+    puts_("  data at "); putdec(sd_clock(SD_FAST_HZ)); puts_(" Hz\n");
+    // the SCR, eight bytes on one data line
+    for (int i = 0; i < 8; i++) LSD_BUF[i] = 0xa5;
+    if ((e = sd_acmd(51, 0, LSD_SHORT | LSD_DATA | LSD_READ, 1, 8))) sd_fail("SCR (one data line)", e);
+    else { puts_("  SCR "); for (int i = 0; i < 8; i++) puthex(LSD_BUF[i], 2); puts_(" (one data line)\n"); }
+    // block 0 on four
+    if ((e = sd_acmd(6, 2, LSD_SHORT, 0, 0))) sd_fail("ACMD6", e);
+    else {
+      sd_wide = LSD_WIDE;
+      for (int i = 0; i < 512; i++) LSD_BUF[i] = 0x5a;
+      if ((e = sd_cmd(17, 0, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512))) sd_fail("block 0 (four data lines)", e);
+      else {
+        const volatile uint8_t *b = LSD_BUF;
+        puts_("  SD block 0: checksum "); puthex(sd_sum(b, 512), 8); puts_(", signature "); puthex(b[510] << 8 | b[511], 4); putch('\n');
+        for (int p = 0; p < 4; p++) {
+          uint8_t q[16];
+          for (int i = 0; i < 16; i++) q[i] = b[446 + 16 * p + i];
+          if (!q[4]) continue;
+          puts_("    partition "); putdec(p + 1); puts_(": type "); puthex(q[4], 2); puts_(", from block "); putdec(rdle32(q + 8));
+          puts_(", "); putsize((uint64_t)rdle32(q + 12) << 9); putch('\n');
+        }
+        ok = 1;
+        // eight blocks in one transfer (the whole buffer)
+        if ((e = sd_cmd(18, 0, LSD_SHORT | LSD_DATA | LSD_READ, 8, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) { if (e) sd_fail("blocks 0..7 in one transfer", e); ok = !e; }
+        if (!e) { puts_("  SD blocks 0..7 in one transfer: checksum "); puthex(sd_sum(LSD_BUF, 4096), 8); putch('\n'); }
+      }
+    }
+  }
+  return ok;
+}
+#ifdef SD_WRITE_TEST
+static uint8_t sd_pat(uint32_t blk, int i) { return (uint8_t)((i * 7 + blk * 13 + 5) ^ (i >> 3)); }
+static void sd_write_test(void) {
+  uint32_t m = sd_hc ? 1 : 512;
+  int e, bad = 0;
+  if (!sd_report()) return;
+  for (int i = 0; i < 512; i++) LSD_BUF[i] = sd_pat(100, i);
+  if ((e = sd_cmd(24, 100 * m, LSD_SHORT | LSD_DATA | LSD_WRITE, 1, 512))) { sd_fail("writing a block", e); return; }
+  for (int i = 0; i < 2048; i++) LSD_BUF[i] = sd_pat(200 + i / 512, i % 512);
+  if ((e = sd_cmd(25, 200 * m, LSD_SHORT | LSD_DATA | LSD_WRITE, 4, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) if (e) { sd_fail("writing four blocks", e); return; }
+  for (int i = 0; i < 2048; i++) LSD_BUF[i] = 0;
+  if ((e = sd_cmd(18, 200 * m, LSD_SHORT | LSD_DATA | LSD_READ, 4, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) if (e) { sd_fail("reading four blocks", e); return; }
+  for (int i = 0; i < 2048; i++) if (LSD_BUF[i] != sd_pat(200 + i / 512, i % 512)) bad++;
+  if ((e = sd_cmd(17, 100 * m, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512))) { sd_fail("reading a block", e); return; }
+  for (int i = 0; i < 512; i++) if (LSD_BUF[i] != sd_pat(100, i)) bad++;
+  puts_("  SD write test: "); if (bad) { putdec(bad); puts_(" bytes differ: FAILED\n"); } else puts_("OK\n");
+}
+#endif
