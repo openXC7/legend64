@@ -1,4 +1,5 @@
-// (This board's copy of src/main/verilog/sd_top.sv: one input more, sd_blk_go_i, handed to the data engine.)
+// (This board's copy of src/main/verilog/sd_top.sv: one input more, sd_blk_go_i, handed to the data engine,
+// and the engines on the system clock with enables in place of a derived SD clock.)
 // 
 // (c) Copyright 2008 - 2013 Xilinx, Inc. All rights reserved.
 // 
@@ -61,7 +62,9 @@
 `default_nettype none
 
 module sd_top(
- input wire 		 sd_clk,
+ input wire 		 sd_clk,      // (local change) the system clock, with the two strobes below for the SD clock's edges
+ input wire 		 sd_rise_i,
+ input wire 		 sd_fall_i,
  input wire 		 cmd_rst,
  input wire 		 data_rst,
  input wire [2:0] 	 setting_i,
@@ -115,7 +118,7 @@ module sd_top(
 		      5'b0,finish_data_o,sd_data_busy,finish_cmd_o,
 		      index_ok_o,crc_ok_o,data_crc_ok,sd_busy};
 	    
-always @(negedge sd_clk)
+always @(posedge sd_clk) if (sd_fall_i)
   begin
      if (data_rst)
        sd_xfr_addr <= 0;
@@ -130,6 +133,7 @@ always @(negedge sd_clk)
    
 sd_cmd_serial_host cmd_serial_host0(
     .sd_clk     (sd_clk),
+    .sd_ce      (sd_rise_i),
     .rst        (cmd_rst),
     .setting_i  (setting_i),
     .cmd_i      ({cmd_i,arg_i}),
@@ -150,6 +154,8 @@ sd_cmd_serial_host cmd_serial_host0(
 
 sd_data_serial_host data_serial_host0(
     .sd_clk         (sd_clk),
+    .sd_ce          (sd_rise_i),
+    .sd_ce_n        (sd_fall_i),
     .rst            (data_rst),
     .data_in        (sd_data_i),
     .rd             (sd_rd_o),

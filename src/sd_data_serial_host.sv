@@ -49,7 +49,9 @@
 `include "sd_defines.h"
 
 module sd_data_serial_host(
-           input 			 sd_clk,
+           input 			 sd_clk,   // (local change) the system clock: the engine moves when sd_ce says the SD clock rises;
+           input 			 sd_ce,    // there is no derived SD clock in the FPGA (see README)
+           input 			 sd_ce_n,  // the SD clock falls (the CRCs')
            input 			 rst,
            //Tx Fifo
            input [31:0] 		 data_in,
@@ -116,7 +118,7 @@ reg [4:0] data_index;
 genvar i;
 generate
     for(i=0; i<4; i=i+1) begin: CRC_16_gen
-         sd_crc_16 CRC_16_i (crc_in[i], crc_in[4], ~sd_clk, crc_rst, crc_calc[i]);
+         sd_crc_16 CRC_16_i (crc_in[i], crc_in[4], sd_ce_n, crc_rst, crc_calc[i], sd_clk);
     end
 endgenerate
 
@@ -156,7 +158,7 @@ begin: FSM_OUT
            data_out <= 0;
            transf_cnt_o <= 0;
     end
-    else begin
+    else if (sd_ce) begin
            // sd data input pad register
            DAT_dat_reg <= DAT_dat_i;
            crnt_din = 4'hf;

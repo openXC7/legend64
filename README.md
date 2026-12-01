@@ -40,7 +40,7 @@ like what they should be; else it goes on to the network. `s` at the prompt does
 
 What differs from `periph_soc.sv`:
 
-* The SD clock is the system clock divided (as `sd_clock_divider`; once on it is never stopped), not a clock
+* The SD clock is the system clock divided (as `sd_clock_divider`; once on it is never stopped), and it is not a clock inside the FPGA: the host runs on the system clock with enables at the SD clock's edges, so no divided clock is routed across the fabric to a clock buffer (`src/` has copies of `sd_top`, both engines and the CRCs changed for this), not a clock
   generator reprogrammed by the driver. Register 1 is the divider: SD clock = clk / (2 (n + 1)).
 * The card's lines come in through two flip-flops on the system clock. With the level shifter's delay
   this limits the card's clock to about an eighth of the system clock.

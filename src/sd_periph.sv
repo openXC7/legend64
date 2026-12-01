@@ -130,8 +130,8 @@ module sd_periph (
 
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
    // (it is never stopped while it is on)
-   wire        sd_clk, sd_rise, blk_go;
-   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .SD_CLK(sd_clk), .RISE(sd_rise));
+   wire        sd_rise, sd_fall, sd_pad, blk_go;
+   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .SD_PAD(sd_pad), .RISE(sd_rise), .FALL(sd_fall));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -141,7 +141,7 @@ module sd_periph (
    reg [5:0]   sd_cmd_i_s;
    reg [31:0]  sd_cmd_arg, sd_cmd_timeout;
    reg         sd_cmd_start;
-   always @(posedge sd_clk)
+   always @(posedge clk) if (sd_rise)
      begin
         sd_align <= sd_align_reg;
         sd_cmd_arg <= sd_cmd_arg_reg;
@@ -181,7 +181,9 @@ module sd_periph (
    assign sd_status[3:0] = 4'b0;
 
    sd_top sdtop(
-       .sd_clk     (sd_clk),
+       .sd_clk     (clk),
+       .sd_rise_i  (sd_rise),
+       .sd_fall_i  (sd_fall),
        .cmd_rst    (~(sd_cmd_rst&rstn)),
        .data_rst   (~(sd_data_rst&rstn)),
        .setting_i  (sd_cmd_setting),
@@ -224,7 +226,7 @@ module sd_periph (
 
    // ---- the pads: the clock driven only while it is on; the data lines high through command 0
    wire        cmd0_hold = cmd_oe && sd_cmd_i_s == 6'd0 && !dat_oe;
-   assign sd_clk_o  = ~sd_clk;
+   assign sd_clk_o  = sd_pad;
    assign sd_clk_oe = sd_clk_rst;
    assign sd_cmd_o  = cmd_to_mem;
    assign sd_cmd_oe = cmd_oe;
@@ -234,7 +236,7 @@ module sd_periph (
    // ---- the buffer, 512 doublewords: the SD side on the falling edge of the SD clock, the other on clk
    // (the processor's, or, in a DMA transfer, the mover's below)
    reg         sd_xfr_addr_prev;
-   always @(negedge sd_clk) if (tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
+   always @(posedge clk) if (sd_fall && tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
    wire [63:0] douta, doutb;
    wire [31:0] swapbein = {data_in_rx[7:0], data_in_rx[15:8], data_in_rx[23:16], data_in_rx[31:24]};
    wire        dma = sd_dma_reg[0];
@@ -245,7 +247,7 @@ module sd_periph (
    reg  [8:0]  mv_addr;
    reg  [63:0] mv_q;
    sd_periph_buf sd_buf (
-       .clka(sd_clk), .ena(tx_rd | rx_wr_en), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
+       .clka(clk), .ena((tx_rd | rx_wr_en) && sd_fall), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
        .clkb(clk), .enb(buf_en | mv_en), .web(mv_en ? {8{mv_we}} : buf_we), .addrb(mv_en ? mv_addr : addr[8:0]),
        .dinb(mv_en ? mv_q : wdata), .doutb(doutb));
 
@@ -265,9 +267,9 @@ module sd_periph (
    // begun is sent or received at the SD clock's own pace, and the SD clock is never stopped. (Before, each
    // 32-bit word was an access of the port with the clock held meanwhile, anywhere in a block.)
    reg         rxb_tgl;                     // a block has been received: its last word is in the buffer
-   always @(negedge sd_clk or posedge rst)
+   always @(posedge clk or posedge rst)
      if (rst) rxb_tgl <= 1'b0;
-     else if (rx_wr_en && dma && sd_xfr_addr[6:0] == 7'h7f) rxb_tgl <= ~rxb_tgl;
+     else if (sd_fall && rx_wr_en && dma && sd_xfr_addr[6:0] == 7'h7f) rxb_tgl <= ~rxb_tgl;
    localparam  MV_IDLE = 3'd0, MV_FRD = 3'd1, MV_FWAIT = 3'd2, MV_FWR = 3'd3, MV_DRD = 3'd4, MV_DWR = 3'd5;
    reg  [2:0]  mv;
    reg  [15:0] fb, hb, rb, db;              // blocks: fetched, begun by the controller; received, carried to memory
@@ -382,27 +384,31 @@ module sd_periph (
        end
 endmodule
 
-// The SD clock: CLK / (2 * (DIVIDER + 1)) through a clock buffer, as lowRISC's sd_clock_divider. Once out of
-// reset it runs without a break: nothing can hold it.
+// The SD clock: CLK / (2 * (DIVIDER + 1)), as lowRISC's sd_clock_divider -- but it is not a clock inside the
+// FPGA. A divided clock is a flip-flop's output taken across the fabric to a clock buffer, and that route puts
+// its tree an unknown way behind the system clock's. Here the host's logic is all on CLK and is told when the
+// SD clock rises and falls (RISE, FALL: it does so at the end of this cycle); the only thing that toggles at
+// the SD clock's rate is the flip-flop that drives the pad (inverted, as the pad was: the card's clock falls
+// where the host's rises). Once out of reset it runs without a break: nothing can hold it.
 module sd_periph_clk (
     input  wire       CLK,
     input  wire [7:0] DIVIDER,
     input  wire       RST,
-    output wire       SD_CLK,
-    output wire       RISE       // the clock rises at the end of this cycle of CLK
+    output reg        SD_PAD,
+    output wire       RISE,
+    output wire       FALL
 );
    reg [7:0] ClockDiv;
-   reg       SD_CLK_O;
-   BUFG SD_CLK_buf_inst (.O(SD_CLK), .I(SD_CLK_O));
+   reg       SD_CLK_O;           // the host's SD clock phase
    assign RISE = !RST && ClockDiv == DIVIDER && !SD_CLK_O;
+   assign FALL = !RST && ClockDiv == DIVIDER && SD_CLK_O;
    always @(posedge CLK or posedge RST)
-     if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; end
-     else if (ClockDiv == DIVIDER) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; end
+     if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; SD_PAD <= 1; end
+     else if (ClockDiv == DIVIDER) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; SD_PAD <= SD_CLK_O; end
      else ClockDiv <= ClockDiv + 8'h1;
 endmodule
 
-// The buffer: a true dual-port memory of 512 doublewords with byte write enables, port A on the falling edge
-// of its clock. Both ports read the old contents on a write, with the output registered once.
+// The buffer: a true dual-port memory of 512 doublewords with byte write enables. Both ports read the old contents on a write, with the output registered once.
 module sd_periph_buf (
     input  wire        clka,
     input  wire        ena,
@@ -427,7 +433,6 @@ module sd_periph_buf (
           .READ_WIDTH_A(36), .READ_WIDTH_B(36), .WRITE_WIDTH_A(36), .WRITE_WIDTH_B(36),
           .WRITE_MODE_A("READ_FIRST"), .WRITE_MODE_B("READ_FIRST"),
           .DOA_REG(0), .DOB_REG(0),
-          .IS_CLKARDCLK_INVERTED(1'b1),
           .SIM_DEVICE("7SERIES")
       ) ram (
           .CLKARDCLK(clka), .CLKBWRCLK(clkb),
@@ -449,7 +454,7 @@ module sd_periph_buf (
    reg [63:0] mem [0:511];
    reg [63:0] qa, qb;
    integer    i;
-   always @(negedge clka) if (ena) begin
+   always @(posedge clka) if (ena) begin
       qa <= mem[addra];
       for (i = 0; i < 8; i = i + 1) if (wea[i]) mem[addra][8*i +: 8] <= dina[8*i +: 8];
    end

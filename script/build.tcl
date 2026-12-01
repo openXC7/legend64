@@ -43,8 +43,7 @@ read_verilog -sv [list \
     $root/fpga/rtl/legend_flash.sv $root/fpga/rtl/legend_reconfig.sv \
     $brd/src/sd_periph.sv $brd/src/sd_data_serial_host.sv $brd/src/sd_top.sv \
     $eth/eth_mac_1g.sv $eth/axis_gmii_rx.sv $root/fpga/third_party/verilog-ethernet/axis_gmii_tx.sv $eth/rgmii_lfsr.sv]
-read_verilog [list $eth/liteeth_sgmii_phy.v $lr/src/main/verilog/sd_cmd_serial_host.v \
-    $lr/src/main/verilog/sd_crc_7.v $lr/src/main/verilog/sd_crc_16.v $lr/src/main/verilog/sd_clock_divider.v]
+read_verilog [list $eth/liteeth_sgmii_phy.v $brd/src/sd_cmd_serial_host.v $brd/src/sd_crc_7.v $brd/src/sd_crc_16.v]
 if {$litedram} {
     read_verilog $ldir/gateware/litedram_core.v
     read_xdc $root/fpga/litedram/vc707_ddr3_pins.xdc
