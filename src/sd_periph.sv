@@ -12,17 +12,17 @@
 //     written:  0 align   1 clock divider (8 bits: SD clock = clk / (2 * (n + 1)))   2 argument   3 command index
 //               4 {data_start[2:0], setting[2:0]}   5 start   6 {sd_reset, clock on, data runs, command runs}
 //               7 block count   8 block size   9 timeout (SD clocks)   10 DMA: the address of the data in main
-//               memory (a multiple of 4), bit 0 set to use it   11 interrupt enable   15 LEDs
+//               memory (a multiple of 8), bit 0 set to use it   11 interrupt enable   15 LEDs
 //     read:     0-3 response words   4 command wait count   5 status   6,7 the command packet   8 data wait count
 //               9 transfer count   12 card detect (1: no card)   13 buffer transfer address   14 interrupt status
 //               {no card, card, data finished, command finished}   16-27 what was written to 0-11
 //   addr[11] = 1: the buffer, 512 doublewords (addr[8:0]).
-// DMA (register 10, bit 0): the data goes straight between the card and main memory, through the SoC's device
-// port into the cache (legend64_soc x_*: the port the Ethernet MAC uses), so what the card's data and the
-// processor see is one memory, and a transfer is not held to the buffer's eight blocks. The controller hands
-// over or asks for a 32-bit word at a time; each is one access of the port, and the SD clock is held (low:
-// the pad high) for as long as that takes -- a line fetched from the memory, the MAC first -- so nothing is
-// lost and nothing needs a FIFO. With bit 0 clear the data is in the buffer, as in periph_soc.sv.
+// DMA (register 10, bit 0): the data goes between the card and main memory through the SoC's device port into
+// the cache (legend64_soc x_*: the port the Ethernet MAC uses), so what the card's data and the processor see
+// is one memory, and a transfer is not held to the buffer's eight blocks. The address is a multiple of 8 and
+// the block size 512. Whole blocks pass through the buffer, used as a ring: a block is begun on the card's
+// lines only when it can be finished without the memory (see "DMA" below). With bit 0 clear the data is in
+// the buffer, as in periph_soc.sv.
 // What differs from periph_soc.sv, and why:
 //   * the SD clock is the system clock divided (as lowRISC's sd_clock_divider, which its earlier systems
 //     had, with a way to hold it) and not a clock generator reprogrammed through register 1 and register 10:
@@ -93,6 +93,7 @@ module sd_periph (
    reg [31:0]  sd_dma_reg;                  // the data's address in main memory; bit 0: DMA
    reg         sd_detect_reg;
    wire [31:0] sd_status;
+   wire        drained;                     // (DMA, below) what was read from the card is all in memory
 
    always @(posedge clk)
      if (rst)
@@ -105,7 +106,7 @@ module sd_periph (
        end
      else
        begin
-          sd_irq_stat_reg <= {~sd_detect_reg, sd_detect_reg, sd_status[10], sd_status[8]};
+          sd_irq_stat_reg <= {~sd_detect_reg, sd_detect_reg, sd_status[10] && drained, sd_status[8]};
           irq <= |(sd_irq_en_reg & sd_irq_stat_reg);
           if (wr_reg)
             case (addr[3:0])
@@ -119,7 +120,7 @@ module sd_periph (
               7: sd_blkcnt_reg <= wdata[15:0];
               8: sd_blksize_reg <= wdata[11:0];
               9: sd_cmd_timeout_reg <= wdata[31:0];
-              10: sd_dma_reg <= {wdata[31:2], 1'b0, wdata[0]};
+              10: sd_dma_reg <= {wdata[31:3], 2'b00, wdata[0]};
               11: sd_irq_en_reg <= wdata[3:0];
               15: to_led <= wdata[21:0];
               default:;
@@ -127,7 +128,7 @@ module sd_periph (
        end
 
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
-   // (and held low while a word of a DMA transfer is on its way: sd_hold, below)
+   // (and held low between the blocks of a DMA transfer when the next cannot yet be begun: sd_hold, below)
    wire        sd_clk, sd_hold, sd_rise;
    sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_CLK(sd_clk), .RISE(sd_rise));
 
@@ -228,81 +229,87 @@ module sd_periph (
    assign sd_dat_o  = cmd0_hold ? 4'hf : dat_to_mem;
    assign sd_dat_oe = dat_oe || cmd0_hold;
 
-   // ---- the buffer, 512 doublewords: the SD side on the falling edge of the SD clock, the processor's on clk
+   // ---- the buffer, 512 doublewords: the SD side on the falling edge of the SD clock, the other on clk
+   // (the processor's, or, in a DMA transfer, the mover's below)
    reg         sd_xfr_addr_prev;
    always @(negedge sd_clk) if (tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
    wire [63:0] douta, doutb;
    wire [31:0] swapbein = {data_in_rx[7:0], data_in_rx[15:8], data_in_rx[23:16], data_in_rx[31:24]};
    wire        dma = sd_dma_reg[0];
-   wire [7:0]  rx_wr = (rx_wr_en && !dma) ? (sd_xfr_addr[0] ? 8'hF0 : 8'h0F) : 8'h00;
-   reg  [31:0] dma_tx_q;                    // the word the controller is sending, as it was in memory
-   assign data_out_tx = dma ? {dma_tx_q[7:0], dma_tx_q[15:8], dma_tx_q[23:16], dma_tx_q[31:24]}
-                      : sd_xfr_addr_prev ? {douta[39:32], douta[47:40], douta[55:48], douta[63:56]}
+   wire [7:0]  rx_wr = rx_wr_en ? (sd_xfr_addr[0] ? 8'hF0 : 8'h0F) : 8'h00;
+   assign data_out_tx = sd_xfr_addr_prev ? {douta[39:32], douta[47:40], douta[55:48], douta[63:56]}
                                          : {douta[7:0], douta[15:8], douta[23:16], douta[31:24]};
+   reg         mv_en, mv_we;                // the mover's access to the buffer
+   reg  [8:0]  mv_addr;
+   reg  [63:0] mv_q;
    sd_periph_buf sd_buf (
        .clka(sd_clk), .ena(tx_rd | rx_wr_en), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
-       .clkb(clk), .enb(buf_en), .web(buf_we), .addrb(addr[8:0]), .dinb(wdata), .doutb(doutb));
+       .clkb(clk), .enb(buf_en | mv_en), .web(mv_en ? {8{mv_we}} : buf_we), .addrb(mv_en ? mv_addr : addr[8:0]),
+       .dinb(mv_en ? mv_q : wdata), .doutb(doutb));
 
-   // ---- DMA. The controller's two strobes are taken where the buffer takes them, on the falling edge of the
-   // SD clock: a word received (rx_wr_en) is kept and flagged, a word asked for (tx_rd) is handed over from
-   // the one fetched ahead and the next is fetched. Each flag holds the SD clock low until the system-clock
-   // side has done its access, so the controller's next rising edge -- the only place it can produce or ask
-   // for another word -- comes after it. The words' place: the address in register 10 plus four times their
-   // number in the transfer, counted here from the data engine's reset (the buffer's own counter wraps at 4 KiB).
-   reg         rx_tgl, tx_tgl;
-   reg  [31:0] dma_rx_q;
-   reg  [31:0] dma_tx_word;                 // the word fetched ahead
+   // ---- DMA. The controller sends from and receives into the buffer exactly as without DMA; the buffer is
+   // then a ring of eight 512-byte blocks (the controller's address counter wraps there), and a mover on the
+   // system clock carries whole blocks between it and main memory, a doubleword at each access of the SoC's
+   // device port:
+   //   to the card:   blocks are fetched ahead into the ring, as far as there is room; the controller may
+   //                  begin a block only when all of it is there.
+   //   from the card: each block received is carried to memory; the controller may begin to receive a block
+   //                  only when the ring has room for all of it; "data finished" (status and interrupt)
+   //                  waits for the last block to be in memory.
+   // "May begin" is the SD clock held (low: the pad high) while the controller stands between blocks, its
+   // transfer count at 0 -- before the start bit of a block written, in the gap before a block read. Within
+   // a block the clock never stops: however long the port takes (a line fetched from the memory, the MAC
+   // first), a block once begun is sent or received at the clock's own pace. (Before, each 32-bit word was
+   // an access of the port with the clock held meanwhile, anywhere in a block.)
+   reg         rxb_tgl;                     // a block has been received: its last word is in the buffer
    always @(negedge sd_clk or posedge rst)
-     if (rst) begin rx_tgl <= 1'b0; tx_tgl <= 1'b0; end
-     else
-       begin
-          if (rx_wr_en && dma) begin dma_rx_q <= swapbein; rx_tgl <= ~rx_tgl; end
-          if (tx_rd && dma) begin dma_tx_q <= dma_tx_word; tx_tgl <= ~tx_tgl; end
-       end
-   reg         rx_seen, tx_seen, tx_have, x_busy, x_rd_wait, x_is_tx;
-   reg  [27:0] dma_idx;                     // words done
+     if (rst) rxb_tgl <= 1'b0;
+     else if (rx_wr_en && dma && sd_xfr_addr[6:0] == 7'h7f) rxb_tgl <= ~rxb_tgl;
+   localparam  MV_IDLE = 3'd0, MV_FRD = 3'd1, MV_FWAIT = 3'd2, MV_FWR = 3'd3, MV_DRD = 3'd4, MV_DWR = 3'd5;
+   reg  [2:0]  mv;
+   reg  [15:0] fb, hb, rb, db;              // blocks: fetched, begun by the controller; received, carried to memory
+   reg  [5:0]  dw;                          // the doubleword of the block the mover is at
+   reg         rxb_seen, cnt_nz;
    wire        dma_wr   = sd_data_start_reg[0];                    // memory to card
+   wire        dma_rd   = sd_data_start_reg[1];
    wire        dma_run  = dma && sd_data_rst && sd_clk_rst;
-   wire        rx_pend  = rx_tgl != rx_seen;
-   wire        tx_pend  = tx_tgl != tx_seen;
-   wire        tx_need  = dma_run && dma_wr && (!tx_have || tx_pend);
-   assign sd_hold = dma && (rx_pend || tx_need);
-   wire [31:0] dma_addr = {sd_dma_reg[31:2], 2'b00} + {2'b00, dma_idx, 2'b00} + ((tx_pend && !rx_pend) ? 32'd4 : 32'd0);
-   reg  [29:0] x_addr_q;
-   reg         x_we_q;
-   assign x_req   = x_busy && !x_rd_wait;
-   assign x_we    = x_we_q;
-   assign x_addr  = x_addr_q;
-   assign x_wdata = {dma_rx_q, dma_rx_q};
-   assign x_be    = x_addr_q[2] ? 8'hF0 : 8'h0F;
+   wire        cnt0     = sd_transf_cnt == 16'd0;
+   wire [15:0] ahead    = fb - hb;          // fetched and not begun
+   wire [15:0] behind   = rb - db;          // received and not yet in memory
+   wire        fill_go  = dma_run && dma_wr && fb != sd_blkcnt_reg && ahead < 16'd7;
+   wire        drain_go = dma_run && dma_rd && db != rb;
+   assign      drained  = !(dma_run && dma_rd) || (db == rb && rxb_tgl == rxb_seen);
+   assign sd_hold = dma_run && cnt0 && (dma_wr ? (hb != sd_blkcnt_reg && fb == hb) : (dma_rd && behind >= 16'd7));
+   wire [15:0] mv_blk   = (mv == MV_DRD || mv == MV_DWR) ? db : fb;
+   wire [26:0] mv_dwadr = sd_dma_reg[29:3] + {5'b0, mv_blk, dw};
+   assign x_req   = mv == MV_FRD || mv == MV_DWR;
+   assign x_we    = mv == MV_DWR;
+   assign x_addr  = {mv_dwadr, 3'b000};
+   assign x_wdata = doutb;
+   assign x_be    = 8'hFF;
    always @(posedge clk)
      if (rst || !dma_run)
        begin
-          rx_seen <= rx_tgl; tx_seen <= tx_tgl; tx_have <= 1'b0; x_busy <= 1'b0; x_rd_wait <= 1'b0; dma_idx <= 0;
-       end
-     else if (!x_busy)
-       begin
-          if (rx_pend) begin x_busy <= 1'b1; x_we_q <= 1'b1; x_addr_q <= dma_addr[29:0]; end
-          else if (tx_need)
-            begin
-               // the word after the one just handed over (or the first)
-               x_busy <= 1'b1; x_we_q <= 1'b0; x_addr_q <= dma_addr[29:0];
-               if (tx_pend) begin tx_seen <= tx_tgl; dma_idx <= dma_idx + 1; end
-               tx_have <= 1'b0;
-            end
-       end
-     else if (x_we_q)
-       begin
-          if (x_gnt) begin x_busy <= 1'b0; rx_seen <= rx_tgl; dma_idx <= dma_idx + 1; end
+          mv <= MV_IDLE; fb <= 0; hb <= 0; rb <= 0; db <= 0; dw <= 0; rxb_seen <= rxb_tgl; cnt_nz <= 1'b0;
+          mv_en <= 1'b0; mv_we <= 1'b0;
        end
      else
        begin
-          if (x_gnt) x_rd_wait <= 1'b1;
-          if (x_rd_wait && x_rvalid)
-            begin
-               x_busy <= 1'b0; x_rd_wait <= 1'b0; tx_have <= 1'b1;
-               dma_tx_word <= x_addr_q[2] ? x_rdata[63:32] : x_rdata[31:0];
-            end
+          mv_en <= 1'b0; mv_we <= 1'b0;
+          cnt_nz <= !cnt0;
+          if (dma_wr && !cnt0 && !cnt_nz) hb <= hb + 16'd1;
+          if (rxb_tgl != rxb_seen) begin rxb_seen <= rxb_tgl; rb <= rb + 16'd1; end
+          case (mv)
+            MV_IDLE:
+              if (fill_go) mv <= MV_FRD;
+              else if (drain_go) begin mv_en <= 1'b1; mv_addr <= {db[2:0], dw}; mv <= MV_DRD; end
+            MV_FRD:   if (x_gnt) mv <= MV_FWAIT;
+            MV_FWAIT: if (x_rvalid) begin mv_q <= x_rdata; mv_en <= 1'b1; mv_we <= 1'b1; mv_addr <= {fb[2:0], dw}; mv <= MV_FWR; end
+            MV_FWR:   begin dw <= dw + 6'd1; if (&dw) fb <= fb + 16'd1; mv <= MV_IDLE; end
+            MV_DRD:   mv <= MV_DWR;         // (the buffer is read at this edge: its output stands from the next cycle)
+            MV_DWR:   if (x_gnt) begin dw <= dw + 6'd1; if (&dw) db <= db + 16'd1; mv <= MV_IDLE; end
+            default:  mv <= MV_IDLE;
+          endcase
        end
 
    // ---- status and responses back to the system clock
@@ -314,7 +321,7 @@ module sd_periph (
    reg [31:0]  sd_cmd_resp_sel;
    always @(posedge clk)
      begin
-        sd_status_reg <= sd_status;
+        sd_status_reg <= {sd_status[31:11], sd_status[10] && drained, sd_status[9:0]};
         sd_cmd_response_reg <= sd_cmd_response;
         sd_cmd_wait_reg <= sd_cmd_wait;
         sd_data_wait_reg <= sd_data_wait;

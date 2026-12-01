@@ -22,9 +22,11 @@ Memory map: the SD host's registers are doublewords at `0x4000_8000` (the regist
 lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. Everything else is
 legend64's map.
 
-DMA: with register 10 set to the data's address in main memory (bit 0 set), the data goes straight between
-the card and memory through the port into the cache that the Ethernet MAC uses, a 32-bit word at a time,
-with the SD clock held while each word is on its way. The monitor and the Linux driver both use it; the
+DMA: with register 10 set to the data's address in main memory (a multiple of 8, bit 0 set), 512-byte blocks
+go between the card and main memory (legend64's device port into the cache, which the Ethernet MAC shares)
+by way of the host's buffer, used as a ring of eight blocks. A block is begun on the card's lines only when
+it can be finished without the memory: one to be written is all in the ring first, one to be read has room
+for all of it; the SD clock stops only between blocks, never inside one. The monitor and the Linux driver both use it; the
 buffer remains for the monitor's first reads and for memory that is not on a four-byte boundary.
 
 Starting from the card: after its self-test the monitor looks in the card's first FAT partition (FAT16 or

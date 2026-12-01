@@ -365,18 +365,20 @@ static void lowrisc_sd_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mmc_request_done(mmc, mrq);
 		return;
 	}
-	/* DMA if the request is one piece of memory, on a four-byte boundary, below 4 GiB; else the
+	/* DMA if the request is 512-byte blocks in one piece of memory, on an eight-byte boundary, below 4 GiB
+	 * (the host moves whole blocks between the card and the memory, and begins one on the card's lines
+	 * only when it can finish it, whatever else is using the memory); else the
 	 * host's buffer, which takes no more than its size */
 	if (mrq->data) {
 		struct mmc_data *data = mrq->data;
 		size_t len = data->blocks * data->blksz;
 
-		dma = data->sg_len == 1 && !(len & 3) &&
+		dma = data->sg_len == 1 && data->blksz == 512 &&
 		      dma_map_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data)) == 1;
 		if (dma) {
 			dma_addr_t a = sg_dma_address(data->sg);
 
-			if ((a & 3) || sg_dma_len(data->sg) < len || upper_32_bits(a + len - 1)) {
+			if ((a & 7) || sg_dma_len(data->sg) < len || upper_32_bits(a + len - 1)) {
 				dma_unmap_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data));
 				dma = false;
 			} else {

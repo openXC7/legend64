@@ -179,7 +179,8 @@ static int sd_report(void) {
               for (int i = 0; i < 512; i++) if (m[256 + 512 * b + i] != LSD_BUF[i]) same = 0;
             }
 #else
-            for (int i = 0; i < 4096; i++) if (m[256 + i] != LSD_BUF[i]) same = 0;
+            // (the data went through the buffer, eight blocks at a time: what is left in it is the last eight)
+            for (int i = 0; i < 4096; i++) if (m[256 + 32 * 512 + i] != LSD_BUF[i]) same = 0;
 #endif
             puts_("  SD blocks 0..39 by DMA: checksum "); puthex(sd_sum(m + 256, n), 8);
             puts_(clean ? ", memory round them untouched" : ", THE MEMORY ROUND THEM WAS CHANGED");
