@@ -27,7 +27,7 @@ go between the card and main memory (legend64's device port into the cache, whic
 by way of the host's buffer, used as a ring of eight blocks. A block is begun on the card's lines only when
 it can be finished without the memory: one to be written is all in the ring first, one to be read has room
 for all of it; the SD clock stops only between blocks, never inside one. The monitor and the Linux driver both use it; the
-buffer remains for the monitor's first reads and for memory that is not on a four-byte boundary.
+buffer remains for the monitor's first reads and for data that is not 512-byte blocks on an eight-byte boundary.
 
 Starting from the card: after its self-test the monitor looks in the card's first FAT partition (FAT16 or
 FAT32) for the directory `LEGEND64` with `FW_JUMP.BIN` (OpenSBI), `IMAGE` (the kernel) and `LEGEND64.DTB` (the
