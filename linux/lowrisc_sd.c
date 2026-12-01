@@ -188,7 +188,9 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		return;
 	}
 	len = data->blocks * data->blksz;
-	if (sd_rd(host, data_wait_resp) >= host->cur_timeout)
+	if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) >= 0xffffffe0)
+		data->error = -EILSEQ;	/* the card refused a block: the wait count's low bits are its answer (x101x a bad CRC, x110x a write error) */
+	else if (sd_rd(host, data_wait_resp) >= host->cur_timeout)
 		data->error = -ETIMEDOUT;
 	else if ((data->flags & MMC_DATA_READ) && host->width_setting && !(status & ST_DATA_CRC_OK))
 		data->error = -EILSEQ;	/* (the flag is the four lines' together: it says nothing on one line) */

@@ -295,6 +295,17 @@ begin: FSM_OUT
                 wait_reg_o <= wait_reg_o + 1;
                 if (!DAT_dat_reg[0]) idle_cnt <= 0;
                 else if (idle_cnt != 4'd12) idle_cnt <= idle_cnt + 4'd1;
+                // (local change) The card's answer to the block is 010 for "taken"; 101 says its CRC was wrong and
+                // 110 that the write failed, and after either the card takes no more of the transfer. This host
+                // took the answer in and never looked at it: a refused block passed as written, and the blocks
+                // after it went unanswered. Now the transfer ends there, with the CRC flag clear and the answer
+                // (start bit, three status bits, end bit) in the wait count as ffffffe0 + answer, a value no
+                // timeout reaches, for the driver to tell from a card that did not answer.
+                if (crc_s[3:1] != 3'b010) begin
+                    crc_bad <= 1;
+                    wait_reg_o <= 32'hffffffe0 | crc_s;
+                    state <= FINISH;
+                end else
                 if (wait_reg_o >= timeout_i) begin
                     crc_bad <= 1;
                     state <= FINISH;

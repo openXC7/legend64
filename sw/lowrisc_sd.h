@@ -34,7 +34,8 @@ static uint32_t sd_clock(uint32_t hz) {
   return CLOCK_HZ / (2 * (n + 1));
 }
 static void sd_idle(void) { LSD(lsd_reset) = 5; LSD(lsd_start) = 0; LSD(lsd_reset) = 7; }
-// 0, or what went wrong: 1 no answer, 2 the answer's CRC, 0x10 the data did not end, 0x20 the data's CRC
+// 0, or what went wrong: 1 no answer, 2 the answer's CRC, 0x10 the data did not end, 0x20 the data's CRC,
+// 0x40 the card refused a written block (its answer is in the low bits of the data wait count: 5 a bad CRC, 6 a write error)
 // (the host's "index ok" flag is only right for a long answer, and lowRISC's drivers do not look at it)
 static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uint32_t blksize) {
   int e = 0;
@@ -59,9 +60,10 @@ static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uin
   for (int i = 0; i < 4; i++) sd_r[i] = LSD(lsd_resp0 + i);
   if (!e && (how & LSD_DATA)) {
     for (uint64_t t0 = MTIME; !((st = LSD(lsd_status)) & LSD_ST_DATA_END); ) if (MTIME - t0 > 2 * (uint64_t)CLOCK_HZ) { e = 0x10; break; }
-    if (!e && LSD(lsd_data_wait) >= sd_tmo_clocks) e = 0x10;
+    if (!e && LSD(lsd_data_wait) >= 0xffffffe0u) e = 0x40;     // the card's answer to a written block was not "taken"
+    else if (!e && LSD(lsd_data_wait) >= sd_tmo_clocks) e = 0x10;
     // the host's "data CRC ok" is the four lines' together after a read: it says nothing of a read on one line
-    // (three lines carry no CRC) or of a write (the card's CRC status is not in the status register)
+    // (three lines carry no CRC) or of a write (the card's answer to each block is checked by the host: see above)
     else if (!e && (how & LSD_READ) && sd_wide && !(st & LSD_ST_DATA_CRC_OK)) e = 0x20;
   }
   sd_idle();
@@ -76,7 +78,7 @@ static int sd_acmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, ui
 }
 static int sd_fail(const char *what, int e) {
   puts_("  SD "); puts_(what); puts_(": FAILED (");
-  puts_(e & 1 ? "no answer" : e & 2 ? "the answer's CRC" : e & 0x10 ? "no data" : "the data's CRC");
+  puts_(e & 1 ? "no answer" : e & 2 ? "the answer's CRC" : e & 0x10 ? "no data" : e & 0x40 ? "the card refused a written block" : "the data's CRC");
   puts_(", status "); puthex(LSD(lsd_status), 8); puts_(", waited "); putdec(LSD(lsd_wait)); puts_(" / "); putdec(LSD(lsd_data_wait));
   puts_(" clocks, transferred "); putdec(LSD(lsd_trans_cnt)); puts_(")\n");
   return 0;
