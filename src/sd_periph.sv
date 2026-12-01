@@ -1,7 +1,8 @@
 // See LICENSE for license details (Solderpad Hardware License 0.51, as periph_soc.sv, from which this is taken).
 //
 // sd_periph: the SD-card section of periph_soc.sv (src/main/verilog) on its own, for the legend64 system on the
-// VC707. The controller is lowRISC's sd_top (sd_cmd_serial_host, sd_data_serial_host, the CRCs), unmodified;
+// VC707. The controller is lowRISC's sd_top (sd_cmd_serial_host, sd_data_serial_host, the CRCs: the
+// data engine and sd_top itself in this board's copies, see README);
 // what is here is what periph_soc.sv has round it: the registers the processor writes and reads, the 4 KiB
 // dual-port buffer in which a block waits to be read or has been written, and the SD clock.
 //
@@ -14,18 +15,18 @@
 //               7 block count   8 block size   9 timeout (SD clocks)   10 DMA: the address of the data in main
 //               memory (a multiple of 8), bit 0 set to use it   11 interrupt enable   15 LEDs
 //     read:     0-3 response words   4 command wait count   5 status   6,7 the command packet   8 data wait count
-//               9 transfer count   12 card detect (1: no card)   13 buffer transfer address   14 interrupt status
+//               9 transfer count   10 DMA: blocks begun (to the card) or in memory (from it)   12 card detect (1: no card)   13 buffer transfer address   14 interrupt status
 //               {no card, card, data finished, command finished}   16-27 what was written to 0-11
 //   addr[11] = 1: the buffer, 512 doublewords (addr[8:0]).
 // DMA (register 10, bit 0): the data goes between the card and main memory through the SoC's device port into
 // the cache (legend64_soc x_*: the port the Ethernet MAC uses), so what the card's data and the processor see
 // is one memory, and a transfer is not held to the buffer's eight blocks. The address is a multiple of 8 and
 // the block size 512. Whole blocks pass through the buffer, used as a ring: a block is begun on the card's
-// lines only when it can be finished without the memory (see "DMA" below). With bit 0 clear the data is in
+// lines only when it can be finished without the memory, and the SD clock is never stopped (see "DMA" below). With bit 0 clear the data is in
 // the buffer, as in periph_soc.sv.
 // What differs from periph_soc.sv, and why:
 //   * the SD clock is the system clock divided (as lowRISC's sd_clock_divider, which its earlier systems
-//     had, with a way to hold it) and not a clock generator reprogrammed through register 1 and register 10:
+//     had) and not a clock generator reprogrammed through register 1 and register 10:
 //     register 1 is the divider, and the driver needs no table of generator settings for the board's clock.
 //   * the card's lines are taken through two flip-flops on the system clock (the SD clock is derived from it)
 //     and then kept at each rising edge of the SD clock, where periph_soc.sv has a majority filter on a
@@ -128,9 +129,9 @@ module sd_periph (
        end
 
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
-   // (and held low between the blocks of a DMA transfer when the next cannot yet be begun: sd_hold, below)
-   wire        sd_clk, sd_hold, sd_rise;
-   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_CLK(sd_clk), .RISE(sd_rise));
+   // (it is never stopped while it is on)
+   wire        sd_clk, sd_rise, blk_go;
+   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .SD_CLK(sd_clk), .RISE(sd_rise));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -195,6 +196,7 @@ module sd_periph (
        .sd_data_i  (data_out_tx),
        .sd_dat_to_host(dat_cap),
        .sd_cmd_to_host(cmd_cap),
+       .sd_blk_go_i(blk_go),
        .finish_cmd_o(sd_cmd_finish),
        .finish_data_o(sd_data_finish),
        .response0_o(sd_cmd_response[38:7]),
@@ -251,16 +253,17 @@ module sd_periph (
    // then a ring of eight 512-byte blocks (the controller's address counter wraps there), and a mover on the
    // system clock carries whole blocks between it and main memory, a doubleword at each access of the SoC's
    // device port:
-   //   to the card:   blocks are fetched ahead into the ring, as far as there is room; the controller may
-   //                  begin a block only when all of it is there.
-   //   from the card: each block received is carried to memory; the controller may begin to receive a block
-   //                  only when the ring has room for all of it; "data finished" (status and interrupt)
-   //                  waits for the last block to be in memory.
-   // "May begin" is the SD clock held (low: the pad high) while the controller stands between blocks, its
-   // transfer count at 0 -- before the start bit of a block written, in the gap before a block read. Within
-   // a block the clock never stops: however long the port takes (a line fetched from the memory, the MAC
-   // first), a block once begun is sent or received at the clock's own pace. (Before, each 32-bit word was
-   // an access of the port with the clock held meanwhile, anywhere in a block.)
+   //   to the card:   blocks are fetched ahead into the ring, as far as there is room; the controller begins
+   //                  a block only when all of it is there, and until then waits, the lines idle: a card
+   //                  waits for the next block of a write as long as it takes.
+   //   from the card: each block received is carried to memory. A card does not wait: if, at the end of a
+   //                  block, the ring has no room for all of the next, the controller ends the transfer
+   //                  there. The blocks done can be read (register 10); the driver stops the card, as
+   //                  after any read of several blocks, and asks for the rest again. "Data finished"
+   //                  (status and interrupt) waits for the last block received to be in memory.
+   // So blk_go, below, is the only thing the memory's pace touches, and only between blocks: a block once
+   // begun is sent or received at the SD clock's own pace, and the SD clock is never stopped. (Before, each
+   // 32-bit word was an access of the port with the clock held meanwhile, anywhere in a block.)
    reg         rxb_tgl;                     // a block has been received: its last word is in the buffer
    always @(negedge sd_clk or posedge rst)
      if (rst) rxb_tgl <= 1'b0;
@@ -270,6 +273,13 @@ module sd_periph (
    reg  [15:0] fb, hb, rb, db;              // blocks: fetched, begun by the controller; received, carried to memory
    reg  [5:0]  dw;                          // the doubleword of the block the mover is at
    reg         rxb_seen, cnt_nz;
+   // (simulation only, +sdslow=N: the mover rests N cycles after each doubleword, as a memory port that is
+   // busy elsewhere would make it; with N large the controller has to wait for blocks and end reads short)
+   reg  [15:0] mv_slow;
+   reg  [15:0] mv_slow_set = 0;
+`ifndef SYNTHESIS
+   initial begin : slow_arg integer n; if ($value$plusargs("sdslow=%d", n)) mv_slow_set = n[15:0]; end
+`endif
    wire        dma_wr   = sd_data_start_reg[0];                    // memory to card
    wire        dma_rd   = sd_data_start_reg[1];
    wire        dma_run  = dma && sd_data_rst && sd_clk_rst;
@@ -279,7 +289,7 @@ module sd_periph (
    wire        fill_go  = dma_run && dma_wr && fb != sd_blkcnt_reg && ahead < 16'd7;
    wire        drain_go = dma_run && dma_rd && db != rb;
    assign      drained  = !(dma_run && dma_rd) || (db == rb && rxb_tgl == rxb_seen);
-   assign sd_hold = dma_run && cnt0 && (dma_wr ? (hb != sd_blkcnt_reg && fb == hb) : (dma_rd && behind >= 16'd7));
+   assign blk_go  = !dma_run || (dma_wr ? fb != hb : behind < 16'd7);
    wire [15:0] mv_blk   = (mv == MV_DRD || mv == MV_DWR) ? db : fb;
    wire [26:0] mv_dwadr = sd_dma_reg[29:3] + {5'b0, mv_blk, dw};
    assign x_req   = mv == MV_FRD || mv == MV_DWR;
@@ -291,7 +301,7 @@ module sd_periph (
      if (rst || !dma_run)
        begin
           mv <= MV_IDLE; fb <= 0; hb <= 0; rb <= 0; db <= 0; dw <= 0; rxb_seen <= rxb_tgl; cnt_nz <= 1'b0;
-          mv_en <= 1'b0; mv_we <= 1'b0;
+          mv_en <= 1'b0; mv_we <= 1'b0; mv_slow <= 0;
        end
      else
        begin
@@ -301,13 +311,14 @@ module sd_periph (
           if (rxb_tgl != rxb_seen) begin rxb_seen <= rxb_tgl; rb <= rb + 16'd1; end
           case (mv)
             MV_IDLE:
-              if (fill_go) mv <= MV_FRD;
+              if (mv_slow != 0) mv_slow <= mv_slow - 1;
+              else if (fill_go) mv <= MV_FRD;
               else if (drain_go) begin mv_en <= 1'b1; mv_addr <= {db[2:0], dw}; mv <= MV_DRD; end
             MV_FRD:   if (x_gnt) mv <= MV_FWAIT;
             MV_FWAIT: if (x_rvalid) begin mv_q <= x_rdata; mv_en <= 1'b1; mv_we <= 1'b1; mv_addr <= {fb[2:0], dw}; mv <= MV_FWR; end
-            MV_FWR:   begin dw <= dw + 6'd1; if (&dw) fb <= fb + 16'd1; mv <= MV_IDLE; end
+            MV_FWR:   begin dw <= dw + 6'd1; if (&dw) fb <= fb + 16'd1; mv <= MV_IDLE; mv_slow <= mv_slow_set; end
             MV_DRD:   mv <= MV_DWR;         // (the buffer is read at this edge: its output stands from the next cycle)
-            MV_DWR:   if (x_gnt) begin dw <= dw + 6'd1; if (&dw) db <= db + 16'd1; mv <= MV_IDLE; end
+            MV_DWR:   if (x_gnt) begin dw <= dw + 6'd1; if (&dw) db <= db + 16'd1; mv <= MV_IDLE; mv_slow <= mv_slow_set; end
             default:  mv <= MV_IDLE;
           endcase
        end
@@ -341,6 +352,7 @@ module sd_periph (
        6: sd_cmd_resp_sel = sd_cmd_packet_reg[31:0];
        7: sd_cmd_resp_sel = {16'b0, sd_cmd_packet_reg[47:32]};
        8: sd_cmd_resp_sel = sd_data_wait_reg;
+      10: sd_cmd_resp_sel = {16'b0, dma_wr ? hb : db};
        9: sd_cmd_resp_sel = {16'b0, sd_transf_cnt_reg};
       12: sd_cmd_resp_sel = {31'b0, sd_detect_reg};
       13: sd_cmd_resp_sel = {22'b0, sd_xfr_addr_reg};
@@ -370,26 +382,22 @@ module sd_periph (
        end
 endmodule
 
-// The SD clock: CLK / (2 * (DIVIDER + 1)) through a clock buffer, as lowRISC's sd_clock_divider, and held low
-// while HOLD is set (it finishes a high phase first).
+// The SD clock: CLK / (2 * (DIVIDER + 1)) through a clock buffer, as lowRISC's sd_clock_divider. Once out of
+// reset it runs without a break: nothing can hold it.
 module sd_periph_clk (
     input  wire       CLK,
     input  wire [7:0] DIVIDER,
     input  wire       RST,
-    input  wire       HOLD,
     output wire       SD_CLK,
     output wire       RISE       // the clock rises at the end of this cycle of CLK
 );
    reg [7:0] ClockDiv;
    reg       SD_CLK_O;
    BUFG SD_CLK_buf_inst (.O(SD_CLK), .I(SD_CLK_O));
-   assign RISE = !RST && ClockDiv == DIVIDER && !SD_CLK_O && !HOLD;
+   assign RISE = !RST && ClockDiv == DIVIDER && !SD_CLK_O;
    always @(posedge CLK or posedge RST)
      if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; end
-     else if (ClockDiv == DIVIDER)
-       begin
-          if (!(HOLD && !SD_CLK_O)) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; end
-       end
+     else if (ClockDiv == DIVIDER) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; end
      else ClockDiv <= ClockDiv + 8'h1;
 endmodule
 

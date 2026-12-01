@@ -62,6 +62,7 @@ struct lowrisc_sd_host {
 	int irq;
 	int int_en, width_setting;
 	struct timer_list watchdog;	/* a request the host never finishes */
+	unsigned long short_reads;	/* DMA reads the host ended early (see lowrisc_sd_data_end_irq) */
 	bool dma;			/* the current data request is mapped for DMA */
 	u32 dma_addr;			/* and where */
 };
@@ -213,6 +214,22 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) > host->timeout / 4)
 		dev_info_ratelimited(&host->pdev->dev, "slow write: cmd %u arg %08x, %u blocks, the card was busy for %u clocks of %u a second\n",
 				     host->mrq->cmd->opcode, host->mrq->cmd->arg, data->blocks, sd_rd(host, data_wait_resp), host->timeout);
+	/*
+	 * A read by DMA may end short, without an error: the host never stops the card's clock, and ends the
+	 * transfer between blocks if it has no room for the next (the memory was slow to take the last ones).
+	 * Register 10 reads as the blocks that are in memory; the block layer asks for the rest again.
+	 */
+	if (!data->error && host->dma && (data->flags & MMC_DATA_READ)) {
+		u32 done = sd_rd(host, dma_reg);
+
+		if (done < data->blocks) {
+			host->short_reads++;
+			dev_dbg(&host->pdev->dev, "short read: %u blocks of %u\n", done, data->blocks);
+			len = (size_t)done * data->blksz;
+			if (!done)
+				data->error = -EIO;	/* (the first block always has room) */
+		}
+	}
 	data->bytes_xfered = data->error ? 0 : len;
 	/* the card goes on sending or expecting blocks until it is told to stop */
 	if (host->mrq->stop) {

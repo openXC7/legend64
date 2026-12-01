@@ -65,6 +65,7 @@ module sd_data_serial_host(
            input [`BLKSIZE_W-1:0] 	 blksize,
            input 			 bus_4bit,
            input [`BLKCNT_W-1:0] 	 blkcnt,
+           input 			 blk_go,   // (local change) the next block may be begun: see WRITE_DAT and the end of READ_DAT
            input [1:0] 			 start,
            input [1:0] 			 byte_alignment,
 	   input [31:0] 		 timeout_i,
@@ -191,6 +192,12 @@ begin: FSM_OUT
                   state <= READ_WAIT;
             end
             WRITE_DAT: begin
+                // (local change) A block is begun only when all of it is to hand (blk_go): until then the lines
+                // are left alone, the clock running; the card waits for a start bit as long as it takes.
+                if (transf_cnt_o == 0 && !blk_go) begin
+                    rd <= 0;
+                    DAT_oe_o <= 0;
+                end else begin
                 transf_cnt_o <= transf_cnt_o + 16'h1;
                 rd <= 0;
                 // measure the loop delay with the start bit (the bus is idle high before it)
@@ -274,6 +281,7 @@ begin: FSM_OUT
                     if (&transf_cnt_o) transf_cnt_o <= transf_cnt_o;
                 end
             end
+                end
              WRITE_CRC: begin /* get write ack */
                 DAT_oe_o <= 0;
                 crc_status <= crc_status + 3'h1;
@@ -373,7 +381,10 @@ begin: FSM_OUT
                        crc_lane_ok[k] <= crc_calc[k] == crc_din[k];
                      for (k = 0; k < 4; k=k+1)
                        if (crc_calc[k] != crc_din[k]) crc_bad <= 1;
-                     if (blk_left > 1) begin
+                     // (local change) The card sends the next block whether there is room for it or not, and the
+                     // clock is never stopped: if there is none (blk_go low), the transfer ends here, short, and
+                     // the driver, which stops the card as after any read, asks for the rest again.
+                     if (blk_left > 1 && blk_go) begin
                        // multi-block: the card's next start bit is one clock wide and follows the end bit at once,
                        // so go straight back to READ_WAIT (already past its turnaround delay) with a fresh CRC
                        blk_left <= blk_left - 1;

@@ -25,8 +25,11 @@ legend64's map.
 DMA: with register 10 set to the data's address in main memory (a multiple of 8, bit 0 set), 512-byte blocks
 go between the card and main memory (legend64's device port into the cache, which the Ethernet MAC shares)
 by way of the host's buffer, used as a ring of eight blocks. A block is begun on the card's lines only when
-it can be finished without the memory: one to be written is all in the ring first, one to be read has room
-for all of it; the SD clock stops only between blocks, never inside one. The monitor and the Linux driver both use it; the
+it can be finished without the memory, and the SD clock is never stopped (the card needs it for its own
+work): a block to be written is all in the ring before its start bit, the controller waiting with the lines
+idle until then; a read is ended between blocks if the ring has no room for the next, the blocks done are
+in register 10, and the driver stops the card and asks for the rest again. `src/sd_top.sv` is a copy of
+lowRISC's with one input more for this. The monitor and the Linux driver both use it; the
 buffer remains for the monitor's first reads and for data that is not 512-byte blocks on an eight-byte boundary.
 
 Starting from the card: after its self-test the monitor looks in the card's first FAT partition (FAT16 or
@@ -37,7 +40,7 @@ like what they should be; else it goes on to the network. `s` at the prompt does
 
 What differs from `periph_soc.sv`:
 
-* The SD clock is the system clock divided (as `sd_clock_divider`, with a way to hold it), not a clock
+* The SD clock is the system clock divided (as `sd_clock_divider`; once on it is never stopped), not a clock
   generator reprogrammed by the driver. Register 1 is the divider: SD clock = clk / (2 (n + 1)).
 * The card's lines come in through two flip-flops on the system clock. With the level shifter's delay
   this limits the card's clock to about an eighth of the system clock.

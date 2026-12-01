@@ -41,7 +41,7 @@ read_verilog -sv [list \
     $root/fpga/rtl/legend_ram.sv $root/fpga/rtl/legend_cache.sv $root/fpga/rtl/mig_line_adapter.sv $root/fpga/rtl/litedram_line_adapter.sv \
     $root/fpga/rtl/legend64_soc.sv $brd/src/chip_top.sv $root/fpga/rtl/legend_sgmii.sv \
     $root/fpga/rtl/legend_flash.sv $root/fpga/rtl/legend_reconfig.sv \
-    $brd/src/sd_periph.sv $brd/src/sd_data_serial_host.sv $lr/src/main/verilog/sd_top.sv \
+    $brd/src/sd_periph.sv $brd/src/sd_data_serial_host.sv $brd/src/sd_top.sv \
     $eth/eth_mac_1g.sv $eth/axis_gmii_rx.sv $root/fpga/third_party/verilog-ethernet/axis_gmii_tx.sv $eth/rgmii_lfsr.sv]
 read_verilog [list $eth/liteeth_sgmii_phy.v $lr/src/main/verilog/sd_cmd_serial_host.v \
     $lr/src/main/verilog/sd_crc_7.v $lr/src/main/verilog/sd_crc_16.v $lr/src/main/verilog/sd_clock_divider.v]

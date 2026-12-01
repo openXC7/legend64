@@ -22,6 +22,7 @@ enum { LSD_ST_DATA_CRC_OK = 1 << 5, LSD_ST_CRC_OK = 1 << 6, LSD_ST_INDEX_OK = 1 
 static int sd_hc;                          // the card takes block numbers (else byte addresses)
 static int sd_ready;                       // the card has been initialised and switched to four data lines (sd_start)
 static uint32_t sd_rca, sd_wide, sd_tmo_clocks, sd_r[4];
+static uint32_t sd_done;                   // blocks the last DMA transfer did (a read may end short: see sd_read_mem)
 static uint64_t sd_dma;                    // the next data command's place in main memory (0: the buffer)
 #define LSD_MEM      (DDR_BASE + DDR_SIZE - 0x8000)                /* for the DMA test: 20 KiB and a guard each side */
 
@@ -37,6 +38,7 @@ static void sd_idle(void) { LSD(lsd_reset) = 5; LSD(lsd_start) = 0; LSD(lsd_rese
 // 0, or what went wrong: 1 no answer, 2 the answer's CRC, 0x10 the data did not end, 0x20 the data's CRC,
 // 0x40 the card refused a written block (its answer is in the low bits of the data wait count: 5 a bad CRC, 6 a write error)
 // (the host's "index ok" flag is only right for a long answer, and lowRISC's drivers do not look at it)
+static int sd_read_mem(uint32_t lba, uint32_t n, uint64_t dest);
 static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uint32_t blksize) {
   int e = 0;
   uint32_t st;
@@ -66,6 +68,7 @@ static int sd_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, uin
     // (three lines carry no CRC) or of a write (the card's answer to each block is checked by the host: see above)
     else if (!e && (how & LSD_READ) && sd_wide && !(st & LSD_ST_DATA_CRC_OK)) e = 0x20;
   }
+  if (how & LSD_DATA) sd_done = LSD(lsd_dma);
   sd_idle();
   sd_dma = 0;
   return e;
@@ -168,7 +171,7 @@ static int sd_report(void) {
           int n = 40 * 512, clean = 1, same = 1;
           for (int i = 0; i < n + 512; i++) { keep[i] = m[i]; m[i] = 0x5a; }
           sd_dma = LSD_MEM + 256;
-          if ((e = sd_cmd(18, 0, LSD_SHORT | LSD_DATA | LSD_READ, 40, 512)) | sd_cmd(12, 0, LSD_SHORT, 0, 0)) { if (e) sd_fail("blocks 0..39 by DMA", e); ok = !e; }
+          if ((e = sd_read_mem(0, 40, LSD_MEM + 256))) { sd_fail("blocks 0..39 by DMA", e); ok = 0; }
           if (!e) {
             for (int i = 0; i < 256; i++) if (m[i] != 0x5a || m[256 + n + i] != 0x5a) clean = 0;
             // against the same blocks read one at a time through the buffer (not in the simulation's monitor:
@@ -236,6 +239,9 @@ static int sd_read_mem(uint32_t lba, uint32_t n, uint64_t dest) {    // n sector
     if (c == 1) e = sd_cmd(17, sd_hc ? lba : lba * 512, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512);
     else { e = sd_cmd(18, sd_hc ? lba : lba * 512, LSD_SHORT | LSD_DATA | LSD_READ, c, 512); sd_cmd(12, 0, LSD_SHORT, 0, 0); }
     if (e) return e;
+    // the host never stops the card's clock: with no room for the next block it ends the read there, and
+    // the rest is asked for again
+    if (sd_done < c) { if (!sd_done) return 0x10; c = sd_done; }
     lba += c; n -= c; dest += 512UL * c;
   }
   return 0;
