@@ -156,7 +156,11 @@ module sd_periph (
    // ---- the card's lines in
    reg [1:0]   cmd_sync;
    reg [3:0]   dat_sync0, dat_sync1;
-   reg         cmd_cap;
+   reg         cmd_cap, cmd_sync2, cmd_sync3;
+   reg [3:0]   dat_sync2, dat_sync3;
+   // each line as the majority of its last three system-clock samples: a spike of one sample is not seen
+   wire        cmd_maj = (cmd_sync[1] & cmd_sync2) | (cmd_sync[1] & cmd_sync3) | (cmd_sync2 & cmd_sync3);
+   wire [3:0]  dat_maj = (dat_sync1 & dat_sync2) | (dat_sync1 & dat_sync3) | (dat_sync2 & dat_sync3);
    reg [3:0]   dat_cap;
    always @(posedge clk)
      begin
@@ -164,7 +168,8 @@ module sd_periph (
         dat_sync0 <= sd_dat_i;
         dat_sync1 <= dat_sync0;
         // what the card sent on the SD clock that is ending, for the controller to take in the one beginning
-        if (sd_rise) begin cmd_cap <= cmd_sync[1]; dat_cap <= dat_sync1; end
+        cmd_sync2 <= cmd_sync[1]; cmd_sync3 <= cmd_sync2; dat_sync2 <= dat_sync1; dat_sync3 <= dat_sync2;
+        if (sd_rise) begin cmd_cap <= cmd_maj; dat_cap <= dat_maj; end
      end
 
    // ---- the controller

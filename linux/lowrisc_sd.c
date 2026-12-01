@@ -117,6 +117,7 @@ static void lowrisc_sd_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 {
 	struct mmc_request *mrq = host->mrq;
+	u64 st;
 
 	timer_delete(&host->watchdog);
 	if (host->dma) {
@@ -131,6 +132,18 @@ static void lowrisc_sd_finish_request(struct lowrisc_sd_host *host)
 	host->data = NULL;
 	sd_reset(host, 0, 1, 0, 1);
 	sd_wr(host, start_reg, 0);
+	/*
+	 * The data engine starts on the level of its start input (the command engine's "data follows",
+	 * gated with the direction in the setting register), and that stays up until the command engine
+	 * has seen "start" low, an SD clock or so from now. Let out of reset before then, the data engine
+	 * began the written block over again, with the card not listening, and was stopped part way by the
+	 * next request's reset: the level shifter then held the lines at the last data bits driven, and
+	 * with DAT0 left low the card refused the next write. So: no direction, and wait for the command
+	 * engine to let go.
+	 */
+	sd_wr(host, setting_reg, 0);
+	readq_poll_timeout_atomic(host->ioaddr + 8 * status_resp, st, !(st & ST_CMD_END), 1, 200);
+	udelay(2);
 	sd_reset(host, 0, 1, 1, 1);
 	mmc_request_done(host->mmc, mrq);
 }
@@ -178,6 +191,10 @@ static void lowrisc_sd_cmd_irq(struct lowrisc_sd_host *host, u32 status)
 	}
 }
 
+/* (for tests) every transfer through the host's buffer: only requests that fit it then work */
+static bool nodma;
+module_param(nodma, bool, 0644);
+
 static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 {
 	struct mmc_data *data = host->data;
@@ -206,10 +223,10 @@ static void lowrisc_sd_data_end_irq(struct lowrisc_sd_host *host, u32 status)
 		sg_copy_from_buffer(data->sg, data->sg_len, bounce, len);
 	}
 	if (data->error)
-		dev_warn_ratelimited(&host->pdev->dev,
-			"data error %d: cmd %u arg %08x, %u blocks of %u, %s, status %08x, waited %u of %u clocks, transfer count %u\n",
+		dev_warn(&host->pdev->dev,
+			"data error %d: cmd %u arg %08x, %u blocks of %u, %s at %08x, %u blocks begun, status %08x, waited %u of %u clocks, transfer count %u\n",
 			data->error, host->mrq->cmd->opcode, host->mrq->cmd->arg, data->blocks, data->blksz,
-			host->dma ? "DMA" : "buffer", status, sd_rd(host, data_wait_resp), host->cur_timeout,
+			host->dma ? "DMA" : "buffer", host->dma_addr, sd_rd(host, dma_reg), status, sd_rd(host, data_wait_resp), host->cur_timeout,
 			sd_rd(host, trans_cnt_resp));
 	else if (!(data->flags & MMC_DATA_READ) && sd_rd(host, data_wait_resp) > host->timeout / 4)
 		dev_info_ratelimited(&host->pdev->dev, "slow write: cmd %u arg %08x, %u blocks, the card was busy for %u clocks of %u a second\n",
@@ -390,7 +407,7 @@ static void lowrisc_sd_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		struct mmc_data *data = mrq->data;
 		size_t len = data->blocks * data->blksz;
 
-		dma = data->sg_len == 1 && data->blksz == 512 &&
+		dma = !nodma && data->sg_len == 1 && data->blksz == 512 &&
 		      dma_map_sg(&host->pdev->dev, data->sg, 1, mmc_get_dma_dir(data)) == 1;
 		if (dma) {
 			dma_addr_t a = sg_dma_address(data->sg);

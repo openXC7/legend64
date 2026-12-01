@@ -104,6 +104,7 @@ parameter FINISH     = 8'b01000000;
 parameter NEXT_BLK   = 8'b10000000;   // between the blocks of a multi-block write (local change, see README)
 reg [`BLKCNT_W-1:0] blk_left;
 reg crc_bad;
+reg armed;   // (local change) start has been seen low since the reset: see IDLE
 reg [3:0] idle_cnt;   // clocks DAT0 has been high in WRITE_BUSY
 reg [7:0] lat_cnt;   // clocks from driving the start bit to seeing it come back on DAT0: the board's pad and synchroniser delay
 reg lat_run;
@@ -143,6 +144,7 @@ begin: FSM_OUT
         crc_bad <= 0;
         lat_cnt <= 0;
         lat_run <= 0;
+        armed <= 0;
         blk_left <= 0;
         crc_s <= 0;
         we0 <= 0;
@@ -188,10 +190,21 @@ begin: FSM_OUT
                 data_out <= 0;
                 blk_left <= blkcnt;
                 crc_bad <= 0;
-                if (start == 2'b01)
+                // (local change) A transfer begins on start going up, not on its level. The command engine
+                // holds "data follows" up until it has seen its own start taken away, an SD clock or more after
+                // the driver does that; a driver that let this engine out of reset sooner had the written block
+                // begun over again with the card not listening, and stopped part way by its next reset. The
+                // level shifter on the VC707 holds a line where it was last driven, so DAT0 could be left low,
+                // and the card then refused the next write.
+                if (start == 2'b00)
+                  armed <= 1;
+                else if (armed && start == 2'b01) begin
+                  armed <= 0;
                   state <= WRITE_DAT;
-                else if (start == 2'b10)
+                end else if (armed && start == 2'b10) begin
+                  armed <= 0;
                   state <= READ_WAIT;
+                end
             end
             WRITE_DAT: begin
                 // (local change) A block is begun only when all of it is to hand (blk_go): until then the lines
