@@ -42,8 +42,9 @@ read_verilog -sv [list \
     $root/fpga/rtl/legend64_soc.sv $brd/src/chip_top.sv $root/fpga/rtl/legend_sgmii.sv \
     $root/fpga/rtl/legend_flash.sv $root/fpga/rtl/legend_reconfig.sv \
     $brd/src/sd_periph.sv $brd/src/sd_data_serial_host.sv $brd/src/sd_top.sv \
+    $brd/src/video_periph.sv $brd/src/hdmi_adv7511.sv $brd/src/fb_ram.sv \
     $eth/eth_mac_1g.sv $eth/axis_gmii_rx.sv $root/fpga/third_party/verilog-ethernet/axis_gmii_tx.sv $eth/rgmii_lfsr.sv]
-read_verilog [list $eth/liteeth_sgmii_phy.v $brd/src/sd_cmd_serial_host.v $brd/src/sd_crc_7.v $brd/src/sd_crc_16.v]
+read_verilog [list $eth/liteeth_sgmii_phy.v $brd/src/sd_cmd_serial_host.v $brd/src/sd_crc_7.v $brd/src/sd_crc_16.v $brd/src/fstore2.v]
 if {$litedram} {
     read_verilog $ldir/gateware/litedram_core.v
     read_xdc $root/fpga/litedram/vc707_ddr3_pins.xdc
@@ -56,8 +57,10 @@ read_xdc -unmanaged $root/fpga/legend64_vc707.xdc
 set_property PROCESSING_ORDER LATE [get_files legend64_vc707.xdc]
 read_xdc -unmanaged $brd/constraint/sd.xdc
 set_property PROCESSING_ORDER LATE [get_files sd.xdc]
+read_xdc -unmanaged $brd/constraint/hdmi.xdc
+set_property PROCESSING_ORDER LATE [get_files hdmi.xdc]
 
-synth_design -top chip_top -include_dirs $lr/src/main/verilog -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
+synth_design -top chip_top -include_dirs [list $brd/src $lr/src/main/verilog] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
     -generic LITEDRAM=1'b$litedram -generic SYS_DIV=$sys_div -generic CLK_HZ=$clk_hz -generic BUILD_ID=32'h$build_id \
     -generic BOOT_HEX=$boothex -generic DUAL_ISSUE=$dual -generic SDCARD=1'b$sdcard -generic CACHE_LINES_LOG2=$cache_log2 -generic TLB_ENTRIES=$tlb_entries -generic TX_IFG=$tx_ifg -generic SYNC_CLK=1'b$sync
 write_checkpoint -force $out/synth.dcp

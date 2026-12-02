@@ -8,13 +8,13 @@ here=$(cd "$(dirname "$0")" && pwd); top=$(cd "$here/../../../.." && pwd)
 L=${LEGEND64:?the legend64 checkout}; out=$(mkdir -p "$1" && cd "$1" && pwd); shift
 T=${LEGEND64_TOOLS:-$(cd "$(git -C "$L" rev-parse --git-common-dir)/.." && pwd)}       # (a worktree has no tools/)
 rm -f "$out/boot_sdsim.hex"      # (its dependencies do not know this board's driver)
-make -s -C "$L/fpga/sw" OUT="$out" ROOT="$T" SD_DEFS="-DLOWRISC_SD -I$here/../sw" "$out/boot_sdsim.hex" > "$out/monitor.log" 2>&1 || { tail "$out/monitor.log"; exit 1; }
+make -s -C "$L/fpga/sw" OUT="$out" ROOT="$T" SD_DEFS="-DLOWRISC_SD -DLOWRISC_HID -I$here/../sw" "$out/boot_sdsim.hex" > "$out/monitor.log" 2>&1 || { tail "$out/monitor.log"; exit 1; }
 V=${VERILATOR:-verilator}; [ -z "$VERILATOR" ] && [ -x "$T/tools/verilator/bin/verilator" ] && V=$T/tools/verilator/bin/verilator
 W="-Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -Wno-UNOPTFLAT -Wno-PINMISSING -Wno-DECLFILENAME -Wno-BLKSEQ -Wno-TIMESCALEMOD -Wno-GENUNNAMED -Wno-INITIALDLY -Wno-VARHIDDEN -Wno-IMPORTSTAR -Wno-UNSIGNED -Wno-CMPCONST -Wno-MULTIDRIVEN -Wno-BLKANDNBLK -Wno-STMTDLY -Wno-INFINITELOOP -Wno-SELRANGE -Wno-IMPLICIT"
 S=$top/src/main/verilog
 cd "$L"
-$V --binary --timing -O3 --x-assign 0 --x-initial 0 -j 4 $W --top-module tb -Mdir "$out/obj" -o ../sd_tb "$@" "+define+BOOT_HEX=\"$out/boot_sdsim.hex\"" "+incdir+$S" \
-  "$here/tb_sd.sv" fpga/tb/sd_model.sv "$here/../src/sd_periph.sv" \
+$V --binary --timing -O3 --x-assign 0 --x-initial 0 -j 4 $W --top-module tb -Mdir "$out/obj" -o ../sd_tb "$@" "+define+BOOT_HEX=\"$out/boot_sdsim.hex\"" "+incdir+$here/../src" "+incdir+$S" \
+  "$here/tb_sd.sv" fpga/tb/sd_model.sv "$here/../src/sd_periph.sv" "$here/../src/video_periph.sv" "$here/../src/fstore2.v" "$here/../src/fb_ram.sv" "$here/../src/hdmi_adv7511.sv" \
   "$here/../src/sd_top.sv" "$here/../src/sd_cmd_serial_host.v" "$here/../src/sd_data_serial_host.sv" "$here/../src/sd_crc_7.v" "$here/../src/sd_crc_16.v" \
   fpga/rtl/legend64_soc.sv fpga/rtl/legend_cache.sv fpga/rtl/legend_ram.sv fpga/rtl/legend_uart16550.sv fpga/rtl/legend_plic.sv \
   fpga/rtl/legend_eth.sv fpga/rtl/legend_mdio.sv fpga/rtl/legend_flash.sv rtl/legend64.sv rtl/legend64_rvc.sv rtl/legend64_fpu.sv > "$out/verilator.log" 2>&1 || { grep -A6 "%Error" "$out/verilator.log" | head -40; exit 1; }

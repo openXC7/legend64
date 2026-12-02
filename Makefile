@@ -2,6 +2,7 @@
 # legend64 with lowRISC's SD host on the VC707.
 #   make monitor    the boot monitor with this board's SD driver       -> build/boot.hex
 #   make sim        the SD slot's simulation with a card model         -> build/sim/sd_tb (run from $(LEGEND64))
+#   make sim-video  the text display's simulation on its own           -> build/sim-video/video_tb
 #   make bitstream  Vivado: synthesis to bitstream                     -> build/out/chip_top.bit
 # LEGEND64: the legend64 checkout (its dual-issue branch, with the register port's memory form);
 # LEGEND64_TOOLS: the checkout that has tools/ (the RISC-V toolchain, Verilator) if that is another one.
@@ -11,7 +12,7 @@ LEGEND64_TOOLS ?= $(HOME)/riscv
 LITEDRAM ?= $(LEGEND64_TOOLS)/fpga/litedram/build75
 PERIOD   ?= 13.333
 CLK_HZ   ?= 75000000
-BUILD_ID ?= 00003016
+BUILD_ID ?= 00003018
 DUAL     ?= 1
 VIVADO   ?= /opt/Xilinx/Vivado/2020.2/bin/vivado
 ETH      ?= $(LEGEND64_TOOLS)/third_party/synthgui/projects/vc707_ethmin-src
@@ -21,10 +22,13 @@ OUT  ?= $(here)/build
 monitor:
 	@mkdir -p $(OUT)
 	rm -f $(OUT)/boot.hex
-	$(MAKE) -C $(LEGEND64)/fpga/sw OUT=$(OUT) ROOT=$(LEGEND64_TOOLS) LD=$(LITEDRAM) SD_DEFS="-DLOWRISC_SD -I$(here)/sw" $(OUT)/boot.hex
+	$(MAKE) -C $(LEGEND64)/fpga/sw OUT=$(OUT) ROOT=$(LEGEND64_TOOLS) LD=$(LITEDRAM) SD_DEFS="-DLOWRISC_SD -DLOWRISC_HID -I$(here)/sw" $(OUT)/boot.hex
 
 sim:
 	LEGEND64=$(LEGEND64) LEGEND64_TOOLS=$(LEGEND64_TOOLS) tb/build.sh $(OUT)/sim -GDUAL_ISSUE=$(DUAL)
+
+sim-video:
+	tb/build_video.sh $(OUT)/sim-video
 
 bitstream: monitor
 	@mkdir -p $(OUT)/out
@@ -33,4 +37,4 @@ bitstream: monitor
 	  -tclargs $(LEGEND64) $(OUT)/out $(PERIOD) $(CLK_HZ) $(BUILD_ID) litedram 14 8 8 12 1 > $(OUT)/out/vivado.out 2>&1
 	@grep -a "STAGE" $(OUT)/out/vivado.out | grep -v puts
 
-.PHONY: monitor sim bitstream
+.PHONY: monitor sim sim-video bitstream

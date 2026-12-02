@@ -5,6 +5,9 @@
 // host (src/main/verilog/sd_top.sv, in sd_periph.sv) on its register port:
 //   0x4000_8000  the SD host's registers, a doubleword each     0x4000_c000  its 4 KiB buffer
 //   PLIC source 4: the SD host's interrupt
+// and lowRISC's text display (src/main/verilog/fstore2.v, in video_periph.sv) on the HDMI connector:
+//   0x4000_4000  the text, 16 KiB     0x4000_e000  the display's registers and palette     0x4000_f000  its font
+//   0x4010_0000  the graphics' frame buffer, 1024 x 768 bytes
 // The memory controller's registers stay at 0x4000_0000.
 // legend_freq: the frequency of clk in hertz, measured against a reference clock of known
 // frequency: a gate that turns over every eighth of a second of the reference is counted in clk.
@@ -65,7 +68,8 @@ module chip_top #(
     parameter bit          DUAL_ISSUE       = 1'b0,  // the core takes two instructions a cycle (see legend64)
     parameter bit          LATE_ALU         = 1'b1,  // with DUAL_ISSUE: see legend64
     parameter bit          LINKED_MEM       = 1'b1,  // with DUAL_ISSUE: see legend64
-    parameter bit          SDCARD           = 1'b1   // the SD card slot (sd_periph.sv); 0: its pins are left alone
+    parameter bit          SDCARD           = 1'b1,  // the SD card slot (sd_periph.sv); 0: its pins are left alone
+    parameter bit          VIDEO            = 1'b1   // the text display on HDMI (video_periph.sv); 0: its pins are idle
 ) (
     input  wire        sys_clk_p,
     input  wire        sys_clk_n,
@@ -115,7 +119,17 @@ module chip_top #(
     output wire        sdio_clk,
     inout  wire        sdio_cmd,
     inout  wire [3:0]  sdio_dat,
-    input  wire        sdio_det
+    input  wire        sdio_det,
+    // HDMI (ADV7511, U48) and the I2C bus it is set up over
+    output wire [35:0] HDMI_D,
+    output wire        HDMI_CLK,
+    output wire        HDMI_DE,
+    output wire        HDMI_HSYNC,
+    output wire        HDMI_VSYNC,
+    output wire        HDMI_SPDIF,
+    inout  wire        IIC_SCL_MAIN,
+    inout  wire        IIC_SDA_MAIN,
+    output wire        IIC_MUX_RESET_B
 );
   // ------------------------------------------------------------------ memory controller
   // Either the Xilinx memory interface (calibrates itself in hardware) or a LiteDRAM core
@@ -131,10 +145,16 @@ module chip_top #(
   // port's address is steady from before its request until after the answer, and a new request waits for
   // every acknowledge to have gone.
   wire         soc_dcsr_req, dcsr_we, dcsr_ack;
-  wire [13:0]  dcsr_addr;
+  wire [18:0]  dcsr_addr_w;                     // 2 MiB of register port: the first 64 KiB as before,
+  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second megabyte
+  wire         dcsr_low  = dcsr_addr_w[18:14] == 5'd0;
+  wire         fb_sel    = VIDEO && dcsr_addr_w[18];
   wire [31:0]  dcsr_wdata, dcsr_rdata;
-  wire         sd_sel   = SDCARD && dcsr_addr[13];
-  wire         dcsr_req = soc_dcsr_req && !sd_sel;
+  // (the display has the 16 KiB the memory controller's registers leave free, and for its registers and font the
+  // last 8 KiB, where the SD host's buffer would only be seen again)
+  wire         vid_sel  = fb_sel || (VIDEO && dcsr_low && (dcsr_addr[13:12] == 2'b01 || dcsr_addr[13:11] == 3'b111));
+  wire         sd_sel   = SDCARD && dcsr_low && dcsr_addr[13] && !vid_sel;
+  wire         dcsr_req = soc_dcsr_req && !sd_sel && !vid_sel;
 
   generate if (!LITEDRAM) begin : g_mig
     wire [27:0]  app_addr;
@@ -304,16 +324,40 @@ module chip_top #(
     assign sd_x_req = 1'b0; assign sd_x_we = 1'b0; assign sd_x_addr = 30'h0; assign sd_x_wdata = 64'h0; assign sd_x_be = 8'h0;
     assign sdio_clk = 1'b0;
   end endgenerate
-  legend64_soc #(.CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
+  // ---- the text display: lowRISC's fstore2 (video_periph.sv) with the system clock as its pixel clock, on the
+  // ADV7511. Its address is fstore2's: the text below, the registers and the font above.
+  wire [63:0]  vid_q;
+  wire         vid_ack;
+  generate if (VIDEO) begin : g_video
+    wire scl_t, sda_t, sda_i;
+    video_periph #(.CLK_HZ(CLK_HZ)) u_video (
+        .clk(clk_sys), .rst(rst_sys),
+        .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
+        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[17:1]),
+        .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vid_ack), .rdata(vid_q),
+        .hdmi_d(HDMI_D), .hdmi_de(HDMI_DE), .hdmi_hsync(HDMI_HSYNC), .hdmi_vsync(HDMI_VSYNC), .hdmi_clk(HDMI_CLK),
+        .scl_t(scl_t), .sda_t(sda_t), .sda_i(sda_i));
+    IOBUF u_iobuf_scl (.IO(IIC_SCL_MAIN), .I(1'b0), .T(scl_t), .O());
+    IOBUF u_iobuf_sda (.IO(IIC_SDA_MAIN), .I(1'b0), .T(sda_t), .O(sda_i));
+    assign IIC_MUX_RESET_B = 1'b1;
+  end else begin : g_novideo
+    assign vid_ack = 1'b0; assign vid_q = 64'h0;
+    assign HDMI_D = 36'h0; assign HDMI_CLK = 1'b0; assign HDMI_DE = 1'b0; assign HDMI_HSYNC = 1'b0; assign HDMI_VSYNC = 1'b0;
+    assign IIC_SCL_MAIN = 1'bz; assign IIC_SDA_MAIN = 1'bz; assign IIC_MUX_RESET_B = 1'b1;
+  end endgenerate
+  assign HDMI_SPDIF = 1'b0;
+  wire         wide_sel = sd_sel || vid_sel;
+  wire [63:0]  wide_q   = vid_sel ? vid_q : sd_q;
+  legend64_soc #(.DCSR_AW(21), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
                 .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM)) u_soc (
       .clk(clk_sys), .rst(rst_sys), .ddr_ready(ddr_ready || LITEDRAM), .ddr_soft(LITEDRAM),
       .clk_meas_hz,
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,
-      .dcsr_req(soc_dcsr_req), .dcsr_we, .dcsr_addr, .dcsr_wdata,
-      .dcsr_ack(dcsr_ack || sd_ack), .dcsr_rdata(sd_sel ? sd_q[31:0] : dcsr_rdata),
-      .dcsr_be, .dcsr_wdata64, .dcsr_wide(sd_sel), .dcsr_rdata_hi(sd_q[63:32]),
+      .dcsr_req(soc_dcsr_req), .dcsr_we, .dcsr_addr(dcsr_addr_w), .dcsr_wdata,
+      .dcsr_ack(dcsr_ack || sd_ack || vid_ack), .dcsr_rdata(wide_sel ? wide_q[31:0] : dcsr_rdata),
+      .dcsr_be, .dcsr_wdata64, .dcsr_wide(wide_sel), .dcsr_rdata_hi(wide_q[63:32]),
       .ext_irq(1'b0), .ext_irq2(sd_irq),
       .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
       .x_gnt(sd_x_gnt), .x_rvalid(sd_x_rvalid), .x_rdata(sd_x_rdata),

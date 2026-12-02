@@ -1,26 +1,36 @@
-# legend64 on the VC707, with lowRISC's SD host
+# legend64 on the VC707, with lowRISC's SD host and text display
 
 The lowRISC system for the Xilinx VC707 with the legend64 core in the place of Rocket. What the board
 needs is taken from legend64's own VC707 system (its repository, branch `dual-issue`): the core and its
 cache, 1 GiB of DDR3 through a LiteDRAM controller (the Xilinx memory interface did not calibrate with
 it), SGMII Ethernet, the 16550 UART, the configuration flash, the boot monitor, OpenSBI and mainline
 Linux. From this repository comes the SD card: `sd_top` (`src/main/verilog`), in `src/sd_periph.sv`,
-which is the SD section of `periph_soc.sv` on legend64's register port.
+which is the SD section of `periph_soc.sv` on legend64's register port; and its text display, `fstore2`, in
+`src/video_periph.sv`, on the board's HDMI connector.
 
 | | |
 |---|---|
 | `src/chip_top.sv` | the top level (from legend64's `fpga/rtl/legend64_vc707.sv`) |
 | `src/sd_periph.sv` | registers, the 4 KiB buffer and the SD clock round `sd_top` |
 | `src/sd_data_serial_host.sv` | `src/main/verilog`'s, with three changes made for this board (below) |
+| `src/video_periph.sv` | lowRISC's text display on the register port, and its picture on HDMI |
+| `src/fstore2.v`, `src/font.vh` | `src/main/verilog`'s display, changed for a digital output (below), and its font |
+| `src/fb_ram.sv` | the memory of the display's graphics: a frame buffer of 1024 x 768 bytes |
+| `src/hdmi_adv7511.sv` | the HDMI transmitter's side, from the z86 PC's VC707 board |
 | `constraint/sd.xdc` | the SD clock; the pins are in legend64's `fpga/legend64_vc707.xdc` |
+| `constraint/hdmi.xdc` | the HDMI transmitter's pins and the I2C bus |
 | `script/build.tcl`, `Makefile` | Vivado 2020.2: `make bitstream` |
 | `sw/lowrisc_sd.h` | the boot monitor's driver: its `c` reports the slot and reads the card |
-| `tb/` | simulation with a card model: `make sim` |
+| `sw/lowrisc_hid.h` | the boot monitor's output on the display |
+| `tb/` | simulation with a card model: `make sim`; the display on its own: `make sim-video` |
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
+| `linux/lowrisc_con.c`, `linux/lowrisc_fb.c` | Linux 6.18: the console on the display's text; the frame buffer of its graphics |
+| `linux/fbtest.c` | a test picture and a moving one on `/dev/fb0` |
 
 Memory map: the SD host's registers are doublewords at `0x4000_8000` (the register numbers of
-lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. Everything else is
-legend64's map.
+lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. The display's text is at
+`0x4000_4000` (16 KiB), its registers and palette at `0x4000_e000`, its font at `0x4000_f000`, and the frame buffer of its graphics at
+`0x4010_0000`: the register port is 2 MiB here (`DCSR_AW` of `legend64_soc`). Everything else is legend64's map.
 
 DMA: with register 10 set to the data's address in main memory (a multiple of 8, bit 0 set), 512-byte blocks
 go between the card and main memory (legend64's device port into the cache, which the Ethernet MAC shares)
@@ -84,6 +94,92 @@ on any machine. Make the first partition a small FAT one. The installer says tha
 found (answer yes: the kernel has what it needs built in) and that it installs no boot loader; afterwards
 copy `fw_jump.bin`, `Image` and `legend64.dtb` (its command line with `root=` for the installed root
 partition) into `legend64/` on the FAT partition. Debian's own kernel in `/boot` is not used.
+
+## The text display on HDMI
+
+lowRISC's display (`fstore2`: 128 columns of 16-bit cells, a character with its colour and its background's
+from a palette of sixteen, a cursor, a font that can be written) makes its picture on the system clock, and
+`hdmi_adv7511.sv` gives it to the board's ADV7511 with that clock as the pixel clock, 8 bits a colour. The
+transmitter is set up over the board's I2C bus (the switch at 0x74, channel 5, then the ADV7511 at 0x39), the
+set-up sent again about once a second so that a monitor plugged in later comes up too. This part is the z86
+PC's (`boards/vc707/rtl/z86_vc707_hdmi.sv` there, where it carries the PC's VGA at 25 MHz), unchanged but for
+its flip-flops being asked into the pads.
+
+At 75 MHz the clock is that of VESA's 1024 x 768 at 70 Hz (1328 x 806 in all, both syncs low), and the display
+leaves reset set for it: 128 columns by 32 rows of 8 x 24 cells (each row of the font on two lines), with its
+font, its palette and a screen of spaces, so there is a picture without software. The boot monitor shows on it
+what it sends to the UART (`-DLOWRISC_HID`, `sw/lowrisc_hid.h`). For another system clock the timing
+registers want other numbers (a build at 65 MHz would have the 60 Hz mode's clock).
+
+| Address | |
+|---|---|
+| `0x4000_4000` | the text: cell (row, column) is the 16 bits at `2 * (128 * row + column)`: character, colour `<< 8`, background `<< 12` |
+| `0x4000_e000 + 8 n` | register n: 1 cursor's row of the font, 2 cursor column, 3 cursor row, 4 and 5 horizontal sync from pixel to pixel, 6 line length - 2, 7 and 9 vertical sync from the end of line to the end of line, 8 lines in a frame - 2, 11 and 12 picture from line to line, 13 and 14 from pixel to pixel, 15 pixels in a cell - 1, 16 rows in a cell - 1, 17 clocks in a pixel - 1, 18 bit 0 and bit 1 horizontal and vertical sync low when active, bit 2 a font row on one line and not two; 32 to 47 the palette, `0xRRGGBB` |
+| `0x4000_f000` | the font, written a byte at a time: 16 rows for each of 128 characters, the leftmost pixel in bit 7 |
+| `0x4000_e000 + 8 (256 + n)` | colour n of the graphics' 256, `0xRRGGBB`; register 0 bit 0 shows the graphics in place of the text |
+| `0x4010_0000` | the graphics' frame buffer: the pixel at (x, y) is the byte at `1024 y + x` |
+
+What differs from `src/main/verilog/fstore2.v` is in the head of `src/fstore2.v`: one clock, a data enable,
+syncs of the standard's lengths and polarity (registers 9 and 18 are new), the picture, the syncs and the
+colours leaving together, inferred memories, and the font lowRISC's software loads (`bare_metal/driver/hid.c`)
+already in the font memory (`script/mkfont.py`). The keyboard of `periph_soc.sv` is not here: the board has no
+PS/2 socket.
+
+Graphics, after the frame buffer of lowRISC's later systems (lowrisc-chip's branch `ariane-v0.7`, where it was
+640 x 480 within the text's picture): with register 0 bit 0 set the picture is a frame buffer of 1024 x 768
+bytes, each one of 256 colours, in block memory (`fb_ram.sv`, 192 of the device's 1030 blocks); the text and
+its registers are kept meanwhile. The monitor's `v` reads and writes it with accesses of every size and shows
+a picture of the 256 colours for four seconds.
+
+Linux (6.18; both drivers are built in, and a device tree has one or the other, since they share the display's
+registers; `console=tty0` beside the serial console puts the kernel's messages on the screen):
+
+* `linux/lowrisc_con.c`, `compatible = "lowrisc-vga"` (`VIDEO=lowrisc` to legend64's `linux/build-dtb.sh`): the
+  virtual terminal on the display's text, 128 x 32, in the PC's sixteen colours. From lowRISC's `lowrisc-con.c`.
+* `linux/lowrisc_fb.c`, `compatible = "lowrisc-fb"` (`VIDEO=lowrisc-fb`): the frame buffer, with the kernel's
+  frame buffer console on it (128 x 48) and `/dev/fb0` for programs to map. After lowRISC's `lowrisc_fb.c`.
+
+The SD host's node must end before the display's registers (`reg` of 0x5000 bytes at `0x4000_8000`): with the
+whole 32 KiB it once had, the kernel gives the registers to one driver and refuses the other, and there is no
+root device.
+
+Tried on the board (bitstream 00003018, 75 MHz, timing met with 0.157 ns to spare; a monitor on the HDMI
+connector at 1024 x 768, 70 Hz): the monitor's text, Linux's text console, the frame buffer console, and
+`fbtest` drawing through `/dev/fb0` (the whole screen cleared a byte at a time in 110 ms). Debian 13's own
+X server runs on it (`xserver-xorg-video-fbdev`, depth 8, PseudoColor; `twm`, `xterm`, `xclock`), with nothing
+of its own built: only this in `/etc/X11/xorg.conf.d`, and `xinit` on a free virtual terminal:
+
+    Section "ServerFlags"
+        Option "AutoAddDevices" "false"
+    EndSection
+    Section "Module"
+        Disable "glx"
+    EndSection
+    Section "Device"
+        Identifier "lowRISC"
+        Driver     "fbdev"
+        Option     "fbdev" "/dev/fb0"
+    EndSection
+    Section "Screen"
+        Identifier "Screen0"
+        Device     "lowRISC"
+        DefaultDepth 8
+        SubSection "Display"
+            Depth  8
+            Visual "PseudoColor"
+        EndSubSection
+    EndSection
+
+There is no keyboard or mouse yet: lowRISC's were on Bluetooth, through a second UART, and that is to come.
+A program built on another machine may want a C library made for RV64GC, or none (`fbtest.c` has none): the
+cross library of a recent distribution uses instructions this core does not have.
+
+In simulation (`make sim-video`, then `build/sim-video/video_tb +ppm=<file>`) text is written through the
+register port and a frame is measured at the pins: 1328 x 806 clocks, a picture of 1024 x 768, the syncs' lengths
+and place, the set-up's I2C messages; the frame is written out as a picture. Then the frame buffer is written
+and every pixel of a frame of graphics compared at the pins (`+gppm=<file>` for that picture). `make sim` has
+the display beside the SD host: the monitor's prompt must be on its screen at the end (`+screen` prints the
+screen), and its `v` must find the frame buffer right and leave its picture there.
 
     make sim         # then, in the legend64 checkout: <this directory>/build/sim/sd_tb   (+nosd: an empty slot)
     make bitstream   # build/out/chip_top.bit, 75 MHz, dual issue
