@@ -79,6 +79,7 @@ static int sd_acmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t blocks, ui
   int e = sd_cmd(55, sd_rca << 16, LSD_SHORT, 0, 0);
   return e ? e : sd_cmd(cmd, arg, how, blocks, blksize);
 }
+static uint32_t sd_cid[4];                 // the card's CID as sd_init() read it
 static int sd_fail(const char *what, int e) {
   puts_("  SD "); puts_(what); puts_(": FAILED (");
   puts_(e & 1 ? "no answer" : e & 2 ? "the answer's CRC" : e & 0x10 ? "no data" : e & 0x40 ? "the card refused a written block" : "the data's CRC");
@@ -105,7 +106,7 @@ static int sd_init(void) {
   puts_("; card: OCR "); puthex(SD_RSP, 8); puts_(sd_hc ? " (block addressed" : " (byte addressed");
   puts_(v2 ? ", answers CMD8), ready after " : ", no CMD8), ready after "); putdec(n); puts_(n == 1 ? " try\n" : " tries\n");
   if ((e = sd_cmd(2, 0, LSD_LONG, 0, 0))) return sd_fail("CMD2", e);
-  puts_("  CID "); for (int i = 0; i < 4; i++) puthex(sd_long(i), 8);
+  puts_("  CID "); for (int i = 0; i < 4; i++) puthex(sd_cid[i] = sd_long(i), 8);
   if ((e = sd_cmd(3, 0, LSD_SHORT, 0, 0))) return sd_fail("CMD3", e);
   sd_rca = SD_RSP >> 16;
   if ((e = sd_cmd(9, sd_rca << 16, LSD_LONG, 0, 0))) return sd_fail("CMD9", e);
@@ -199,6 +200,7 @@ static int sd_report(void) {
 }
 #ifdef SD_WRITE_TEST
 static uint8_t sd_pat(uint32_t blk, int i) { return (uint8_t)((i * 7 + blk * 13 + 5) ^ (i >> 3)); }
+#include "lowrisc_sdhci.h"
 static void sd_write_test(void) {
   uint32_t m = sd_hc ? 1 : 512;
   int e, bad = 0;
@@ -216,6 +218,7 @@ static void sd_write_test(void) {
   if ((e = sd_cmd(17, 100 * m, LSD_SHORT | LSD_DATA | LSD_READ, 1, 512))) { sd_fail("reading a block", e); return; }
   for (int i = 0; i < 512; i++) if (LSD_BUF[i] != sd_pat(100, i)) bad++;
   puts_("  SD write test: "); if (bad) { putdec(bad); puts_(" bytes differ: FAILED\n"); } else puts_("OK\n");
+  if (!bad) sdh_test(sd_cid);               // the standard host controller's registers (lowrisc_sdhci.h)
 }
 #endif
 

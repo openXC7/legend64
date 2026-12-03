@@ -135,7 +135,7 @@ module tb #(
   end
 
   // ---------------------------------------------------------------- the SD card
-  bit        sd_nocard = 0, sd_rep_ok = 0, sd_wr_ok = 0, sd_sum_seen = 0;
+  bit        sd_nocard = 0, sd_rep_ok = 0, sd_wr_ok = 0, sd_sum_seen = 0, sdhci_ok = 0;
   int        e_mem = 0, sd_both = 0;              // clocks in which host and card both drove a line
   always @(posedge s_clk) if ((s_cmd_oe && c_cmd_oe) || (s_dat_oe && c_dat_oe != 0)) sd_both++;
   sd_model #(.BLOCKS(SD_BLOCKS), .CMD23(SD_CMD23)) sd (.clk(s_clk), .cmd_i(s_cmd), .cmd_o(c_cmd_o), .cmd_oe(c_cmd_oe),
@@ -180,6 +180,7 @@ module tb #(
     if (line == "  SD host registers and buffer: OK, interrupt OK, a card is in the slot") sd_rep_ok = 1;
     if (line == $sformatf("  SD block 0: checksum %08x, signature 55aa", sd_sum0())) sd_sum_seen = 1;
     if (line == "  SD write test: OK") sd_wr_ok = 1;
+    if (line.len() > 60 && line.substr(0, 7) == "  SDHCI:" && line.substr(line.len() - 4, line.len() - 1) == ": OK") sdhci_ok = 1;
     if (line == $sformatf("  SD blocks 0..7 in one transfer: checksum %08x", sd_sum8())) sd_sum8_seen = 1;
     if (line == $sformatf("  SD blocks 0..39 by DMA: checksum %08x, memory round them untouched, as the buffer read them", sd_sum40())) sd_sum40_seen = 1;
     if (line == "  SD host registers and buffer: OK, interrupt OK, no card in the slot") sd_nocard = 1;
@@ -220,12 +221,14 @@ module tb #(
     wait (prompts == 3);
     for (int i = 0; i < 512; i++) if (sd.mem[100 * 512 + i] !== sd_pat(100, i)) e_mem++;
     for (int b = 200; b < 204; b++) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_pat(b, i)) e_mem++;
+    for (int i = 0; i < 512; i++) if (sd.mem[300 * 512 + i] !== sd_pat(300, i)) e_mem++;       // (the standard registers' own block)
+    for (int b = 299; b < 302; b += 2) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_fill(b, i)) e_mem++;
     for (int b = 99; b < 205; b += (b == 99 ? 2 : b == 101 ? 98 : b == 199 ? 5 : 1))     // the neighbours: 99, 101, 199, 204
       for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_fill(b, i)) e_mem++;
-    $display("\n@@ sdtest: %s (report %s, write test %s, %0d bytes of the card differ from what was written; card: %0d commands, %0d with a bad CRC, %0d unknown, %0d out of range, %0d data blocks with a bad CRC, %0d blocks read, %0d written, %0d CMD12; lines driven by both for %0d clocks; cache coherence checked by the monitor)",
-             (sd_rep_ok && sd_wr_ok && sd_sum_seen && e_mem == 0 && sd.n_cmd_crc == 0 && sd.n_unknown == 0 && sd.n_range == 0 && sd.n_dat_crc == 0
-              && sd.n_wr_blocks == 5 && sd_both == 0) ? "PASS" : "FAIL",
-             sd_rep_ok ? "OK" : "FAILED", sd_wr_ok ? "OK" : "FAILED", e_mem, sd.n_cmd, sd.n_cmd_crc, sd.n_unknown, sd.n_range, sd.n_dat_crc,
+    $display("\n@@ sdtest: %s (report %s, write test %s, standard registers %s, %0d bytes of the card differ from what was written; card: %0d commands, %0d with a bad CRC, %0d unknown, %0d out of range, %0d data blocks with a bad CRC, %0d blocks read, %0d written, %0d CMD12; lines driven by both for %0d clocks; cache coherence checked by the monitor)",
+             (sd_rep_ok && sd_wr_ok && sdhci_ok && sd_sum_seen && e_mem == 0 && sd.n_cmd_crc == 0 && sd.n_unknown == 0 && sd.n_range == 0 && sd.n_dat_crc == 0
+              && sd.n_wr_blocks == 6 && sd_both == 0) ? "PASS" : "FAIL",
+             sd_rep_ok ? "OK" : "FAILED", sd_wr_ok ? "OK" : "FAILED", sdhci_ok ? "OK" : "FAILED", e_mem, sd.n_cmd, sd.n_cmd_crc, sd.n_unknown, sd.n_range, sd.n_dat_crc,
              sd.n_rd_blocks, sd.n_wr_blocks, sd.n_stop, sd_both);
     #(20 * BIT) send("v");                // the graphics: the monitor's own test of the frame buffer, and its picture
     wait (prompts == 4);

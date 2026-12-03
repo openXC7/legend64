@@ -21,6 +21,7 @@ which is the SD section of `periph_soc.sv` on legend64's register port; and its 
 | `constraint/hdmi.xdc` | the HDMI transmitter's pins and the I2C bus |
 | `script/build.tcl`, `Makefile` | Vivado 2020.2: `make bitstream` |
 | `sw/lowrisc_sd.h` | the boot monitor's driver: its `c` reports the slot and reads the card |
+| `src/sdhci_regs.sv`, `sw/lowrisc_sdhci.h` | the SD Host Controller standard's registers in front of the host, and their test (simulation) |
 | `sw/lowrisc_hid.h` | the boot monitor's output on the display |
 | `tb/` | simulation with a card model: `make sim`; the display on its own: `make sim-video` |
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
@@ -95,6 +96,21 @@ on any machine. Make the first partition a small FAT one. The installer says tha
 found (answer yes: the kernel has what it needs built in) and that it installs no boot loader; afterwards
 copy `fw_jump.bin`, `Image` and `legend64.dtb` (its command line with `root=` for the installed root
 partition) into `legend64/` on the FAT partition. Debian's own kernel in `/boot` is not used.
+
+## The standard host controller's registers (in progress)
+
+`src/sdhci_regs.sv` puts the SD Host Controller standard's register set (version 3.00) in front of the same
+host, at byte 0x100 of its range (`0x4000_8100`), for a standard driver such as Linux's `sdhci`. It holds the
+standard's registers and sends each command the way this board's own drivers do through the registers above,
+whose place its outputs take while it is in use (any write to it gives it the host; a write to register 6
+gives the host back). The engines are untouched. It says of itself: base clock 9 MHz (the system clock / 8,
+the fastest this host's way of taking the card's lines allows; the standard's divider divides that), SDMA,
+3.3 V, a card always present (the slot's switch does not work on this board).
+
+So far, in the simulation only (`make sim`: the monitor's `C` goes on to `sw/lowrisc_sdhci.h`): reset, clock,
+the card brought up from CMD0, its CID as the board's registers read it, four blocks read and one written and
+read back by SDMA, the interrupt, a command without an answer timed out. To come: the buffer data port (data
+without DMA), Auto CMD12, the continuation of a read that the host ended short, a Linux glue driver, the board.
 
 ## The text display on HDMI
 

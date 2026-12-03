@@ -8,7 +8,7 @@
 //
 // The processor's side is legend64's register port in its memory form (legend64_soc dcsr_*): a doubleword at
 // `addr` with byte enables, `req` held until `ack`, `ack` until `req` has gone.
-//   addr[11] = 0: the registers, one in each doubleword (index addr[4:0]), as periph_soc.sv has them at
+//   addr[11:5] = 0: the registers, one in each doubleword (index addr[4:0]), as periph_soc.sv has them at
 //                 hid_addr[7:3], so lowRISC's drivers' register numbers stand:
 //     written:  0 align   1 clock divider (8 bits: SD clock = clk / (2 * (n + 1)))   2 argument   3 command index
 //               4 {data_start[2:0], setting[2:0]}   5 start   6 {sd_reset, clock on, data runs, command runs}
@@ -17,6 +17,9 @@
 //     read:     0-3 response words   4 command wait count   5 status   6,7 the command packet   8 data wait count
 //               9 transfer count   10 DMA: blocks begun (to the card) or in memory (from it)   12 card detect (1: no card)   13 buffer transfer address   14 interrupt status
 //               {no card, card, data finished, command finished}   16-27 what was written to 0-11
+//   addr[11:5] = 1: the SD Host Controller standard's register set (sdhci_regs.sv), a byte of it at each byte
+//                 of doublewords 32 to 63 (so at byte offset 0x100 of this module's range). A write to it gives
+//                 it the host; a write to register 6 above gives the host back to the registers above.
 //   addr[11] = 1: the buffer, 512 doublewords (addr[8:0]).
 // DMA (register 10, bit 0): the data goes between the card and main memory through the SoC's device port into
 // the cache (legend64_soc x_*: the port the Ethernet MAC uses), so what the card's data and the processor see
@@ -76,22 +79,48 @@ module sd_periph (
    // ---- the bus: one access in two cycles
    reg         busy;
    wire        go     = req && !ack && !busy;
-   wire        wr_reg = go && we && |be && !addr[11];
+   wire        wr_reg = go && we && |be && addr[11:5] == 7'd0;
+   // the standard host controller's registers (sdhci_regs.sv) at doublewords 32 to 63: byte offset 0x100
+   wire        wr_std = go && we && addr[11:5] == 7'd1;
+   reg         std;                         // they are in use: they stand in for this module's own below
+   wire [63:0] h_rdata;
+   wire        h_irq, h_start;
+   wire [7:0]  h_div;
+   wire [31:0] h_arg, h_timeout, h_dma;
+   wire [5:0]  h_cmd;
+   wire [2:0]  h_setting, h_data_start;
+   wire [3:0]  h_rst;
+   wire [15:0] h_blkcnt;
+   wire [11:0] h_blksize;
    wire        buf_en = go && addr[11];
    wire [7:0]  buf_we = (buf_en && we) ? be : 8'h00;
 
    // ---- registers, system clock
-   reg [1:0]   sd_align_reg;
-   reg [7:0]   sd_div_reg;
-   reg [31:0]  sd_cmd_arg_reg, sd_cmd_timeout_reg;
-   reg [5:0]   sd_cmd_i_reg;
-   reg [2:0]   sd_data_start_reg, sd_cmd_setting_reg;
-   reg         sd_cmd_start_reg;
-   reg         sd_reset, sd_clk_rst, sd_data_rst, sd_cmd_rst;
-   reg [15:0]  sd_blkcnt_reg;
-   reg [11:0]  sd_blksize_reg;
+   reg [1:0]   l_align;
+   reg [7:0]   l_div;
+   reg [31:0]  l_cmd_arg, l_cmd_timeout;
+   reg [5:0]   l_cmd_i;
+   reg [2:0]   l_data_start, l_cmd_setting;
+   reg         l_cmd_start;
+   reg         l_reset, l_clk_rst, l_data_rst, l_cmd_rst;
+   reg [15:0]  l_blkcnt;
+   reg [11:0]  l_blksize;
    reg [3:0]   sd_irq_en_reg, sd_irq_stat_reg;
-   reg [31:0]  sd_dma_reg;                  // the data's address in main memory; bit 0: DMA
+   reg [31:0]  l_dma;                       // the data's address in main memory; bit 0: DMA
+   // what the host runs on: these registers, or the standard set's sequencer
+   wire [1:0]  sd_align_reg       = std ? 2'd0 : l_align;
+   wire [7:0]  sd_div_reg         = std ? h_div : l_div;
+   wire [31:0] sd_cmd_arg_reg     = std ? h_arg : l_cmd_arg;
+   wire [31:0] sd_cmd_timeout_reg = std ? h_timeout : l_cmd_timeout;
+   wire [5:0]  sd_cmd_i_reg       = std ? h_cmd : l_cmd_i;
+   wire [2:0]  sd_data_start_reg  = std ? h_data_start : l_data_start;
+   wire [2:0]  sd_cmd_setting_reg = std ? h_setting : l_cmd_setting;
+   wire        sd_cmd_start_reg   = std ? h_start : l_cmd_start;
+   wire        sd_reset, sd_clk_rst, sd_data_rst, sd_cmd_rst;
+   assign {sd_reset, sd_clk_rst, sd_data_rst, sd_cmd_rst} = std ? h_rst : {l_reset, l_clk_rst, l_data_rst, l_cmd_rst};
+   wire [15:0] sd_blkcnt_reg      = std ? h_blkcnt : l_blkcnt;
+   wire [11:0] sd_blksize_reg     = std ? h_blksize : l_blksize;
+   wire [31:0] sd_dma_reg         = std ? h_dma : l_dma;
    reg         sd_detect_reg;
    wire [31:0] sd_status;
    wire        drained;                     // (DMA, below) what was read from the card is all in memory
@@ -99,29 +128,33 @@ module sd_periph (
    always @(posedge clk)
      if (rst)
        begin
-          sd_align_reg <= 0; sd_div_reg <= 8'd255; sd_cmd_arg_reg <= 0; sd_cmd_i_reg <= 0;
-          sd_data_start_reg <= 0; sd_cmd_setting_reg <= 0; sd_cmd_start_reg <= 0;
-          sd_reset <= 0; sd_clk_rst <= 0; sd_data_rst <= 0; sd_cmd_rst <= 0;
-          sd_blkcnt_reg <= 0; sd_blksize_reg <= 0; sd_cmd_timeout_reg <= 0;
-          sd_irq_stat_reg <= 0; sd_irq_en_reg <= 0; irq <= 0; to_led <= 0; sd_dma_reg <= 0;
+          l_align <= 0; l_div <= 8'd255; l_cmd_arg <= 0; l_cmd_i <= 0;
+          l_data_start <= 0; l_cmd_setting <= 0; l_cmd_start <= 0;
+          l_reset <= 0; l_clk_rst <= 0; l_data_rst <= 0; l_cmd_rst <= 0;
+          l_blkcnt <= 0; l_blksize <= 0; l_cmd_timeout <= 0;
+          sd_irq_stat_reg <= 0; sd_irq_en_reg <= 0; irq <= 0; to_led <= 0; l_dma <= 0; std <= 1'b0;
        end
      else
        begin
           sd_irq_stat_reg <= {~sd_detect_reg, sd_detect_reg, sd_status[10] && drained, sd_status[8]};
-          irq <= |(sd_irq_en_reg & sd_irq_stat_reg);
+          irq <= std ? h_irq : |(sd_irq_en_reg & sd_irq_stat_reg);
+          // whichever set of registers was written last has the host: the standard one from any write to
+          // it, this one from a write to its reset register (as every driver here begins)
+          if (wr_std && |be) std <= 1'b1;
+          if (wr_reg && addr[3:0] == 4'd6) std <= 1'b0;
           if (wr_reg)
             case (addr[3:0])
-              0: sd_align_reg <= wdata[1:0];
-              1: sd_div_reg <= wdata[7:0];
-              2: sd_cmd_arg_reg <= wdata[31:0];
-              3: sd_cmd_i_reg <= wdata[5:0];
-              4: {sd_data_start_reg, sd_cmd_setting_reg} <= wdata[5:0];
-              5: sd_cmd_start_reg <= wdata[0];
-              6: {sd_reset, sd_clk_rst, sd_data_rst, sd_cmd_rst} <= wdata[3:0];
-              7: sd_blkcnt_reg <= wdata[15:0];
-              8: sd_blksize_reg <= wdata[11:0];
-              9: sd_cmd_timeout_reg <= wdata[31:0];
-              10: sd_dma_reg <= {wdata[31:3], 2'b00, wdata[0]};
+              0: l_align <= wdata[1:0];
+              1: l_div <= wdata[7:0];
+              2: l_cmd_arg <= wdata[31:0];
+              3: l_cmd_i <= wdata[5:0];
+              4: {l_data_start, l_cmd_setting} <= wdata[5:0];
+              5: l_cmd_start <= wdata[0];
+              6: {l_reset, l_clk_rst, l_data_rst, l_cmd_rst} <= wdata[3:0];
+              7: l_blkcnt <= wdata[15:0];
+              8: l_blksize <= wdata[11:0];
+              9: l_cmd_timeout <= wdata[31:0];
+              10: l_dma <= {wdata[31:3], 2'b00, wdata[0]};
               11: sd_irq_en_reg <= wdata[3:0];
               15: to_led <= wdata[21:0];
               default:;
@@ -379,12 +412,22 @@ module sd_periph (
       default: sd_cmd_resp_sel = 32'HDEADBEEF;
      endcase
 
+   // ---- the standard host controller's register set
+   sdhci_regs u_std (
+       .clk, .rst, .wr(wr_std), .dw(addr[4:0]), .be, .wdata, .rdata(h_rdata), .irq(h_irq),
+       .o_div(h_div), .o_arg(h_arg), .o_cmd(h_cmd), .o_setting(h_setting), .o_data_start(h_data_start), .o_start(h_start),
+       .o_rst(h_rst), .o_blkcnt(h_blkcnt), .o_blksize(h_blksize), .o_timeout(h_timeout), .o_dma(h_dma),
+       .sd_rise, .status(sd_status_reg),
+       .resp({1'b0, sd_cmd_response_reg[133:103], sd_cmd_response_reg[102:71], sd_cmd_response_reg[70:39], sd_cmd_response_reg[38:7]}),
+       .cmd_wait(sd_cmd_wait_reg), .data_wait(sd_data_wait_reg), .blocks_done(dma_wr ? hb : db),
+       .dat_level(dat_cap), .cmd_level(cmd_cap));
+
    always @(posedge clk)
      if (rst) begin busy <= 1'b0; ack <= 1'b0; end
      else
        begin
           busy <= go;
-          if (busy) begin ack <= 1'b1; rdata <= addr[11] ? doutb : {32'b0, sd_cmd_resp_sel}; end
+          if (busy) begin ack <= 1'b1; rdata <= addr[11] ? doutb : addr[5] ? h_rdata : {32'b0, sd_cmd_resp_sel}; end
           if (!req) ack <= 1'b0;
        end
 endmodule
