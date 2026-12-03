@@ -124,7 +124,7 @@ CMD12 itself. `linux/sdhci-lowrisc.c` is the glue (`"lowrisc,sdhci"`; it refuses
 had, there being no other way for data), and legend64's `SD=lowrisc-sdhci linux/build-dtb.sh` gives the node
 in place of `lowrisc-mmc`'s.
 
-Tried in the simulation only, not yet on the board:
+Tried in the simulation:
 
 * `make sim`, the monitor's `C` (`sw/lowrisc_sdhci.h`): reset, clock, the card brought up from CMD0, its CID
   as the board's registers read it, SCR and SD status, 4 blocks read, 1 and 12 written and read back (the 12
@@ -137,6 +137,13 @@ Tried in the simulation only, not yet on the board:
   the card's image afterwards. 18848 blocks read and 518 written, no CRC error; 237 million cycles, 18 minutes.
 
 Bitstream 00003020 has it (75 MHz, worst slack +0.236 ns, hold +0.048 ns; `sdhci_regs` is 813 LUTs).
+
+On the board (3 December 2026, the 8 GB card): 00003020 starts Debian from the card through the board's own
+registers as before, and, given the kernel with `sdhci-lowrisc.c` and the `lowrisc,sdhci` node, through the
+standard ones ("SDHCI controller on 40008100.mmc using DMA", "new SDHC card at address aaaa"). 32 MiB read
+past the page cache at 4.2 MB/s (lowRISC's driver: 4.1), 16 MiB written at 2.7 MB/s, a 16 MiB file of random
+bytes written twice and read back from the card with the same MD5. No faster, then: the card's clock is the
+same 9.375 MHz.
 
 ## The text display on HDMI
 
