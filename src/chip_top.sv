@@ -307,8 +307,13 @@ module chip_top #(
   generate if (SDCARD) begin : g_sd
     wire [3:0] sd_dat_o, sd_dat_i;
     wire       sd_clk_o, sd_clk_oe, sd_cmd_o, sd_cmd_oe, sd_cmd_i, sd_dat_oe;
-    sd_periph u_sd (
-        .clk(clk_sys), .rst(rst_sys),
+    // The SD side on the board's 200 MHz clock where that is to hand (it is the frequency counter's reference
+    // above, and unrelated to the system clock as far as the constraints go): the card's clock is then that
+    // clock / 8 = 25 MHz, taken eight times a bit, where the system clock / 8 was 9.375 MHz. Else all on the
+    // system clock as before.
+    sd_periph #(.SD_NUM(SYNC_CLK ? 2000 : 1), .SD_DEN(SYNC_CLK ? CLK_HZ / 100_000 : 1), .FAST_N(8'd3),
+                .BASE_MHZ(SYNC_CLK ? 8'd25 : 8'(CLK_HZ / 8_000_000)), .CAP_DLY(SYNC_CLK ? 2'd2 : 2'd0)) u_sd (
+        .clk(clk_sys), .rst(rst_sys), .clk_sd(SYNC_CLK ? freq_ref : clk_sys),
         .req(soc_dcsr_req && sd_sel), .we(dcsr_we), .addr(dcsr_addr[12:1]), .be(dcsr_be), .wdata(dcsr_wdata64),
         .ack(sd_ack), .rdata(sd_q), .irq(sd_irq), .to_led(),
         .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),

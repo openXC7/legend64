@@ -42,9 +42,19 @@
 //     command 0 goes to SPI mode and answers no command after it.
 //   * the pads' buffers are in the top level (sd_*_o / _oe / _i here).
 `default_nettype none
-module sd_periph (
+module sd_periph #(
+    // the SD side's clock (clk_sd) over the system clock, as SD_NUM / SD_DEN; the divider for the fastest SD clock
+    // and that clock in MHz (for the standard's capabilities); the cycles of clk_sd after the SD clock's rising
+    // edge at which the card's lines are kept (register 12)
+    parameter integer   SD_NUM   = 1,
+    parameter integer   SD_DEN   = 1,
+    parameter [7:0]     FAST_N   = 8'd3,
+    parameter [7:0]     BASE_MHZ = 8'd9,
+    parameter [1:0]     CAP_DLY  = 2'd0
+) (
     input  wire         clk,
     input  wire         rst,
+    input  wire         clk_sd,      // the SD side's clock: any relation to clk, or none
     // the register port
     input  wire         req,
     input  wire         we,
@@ -85,7 +95,7 @@ module sd_periph (
    reg         std;                         // they are in use: they stand in for this module's own below
    wire [63:0] h_rdata;
    wire        h_irq, h_start;
-   wire [7:0]  h_div;
+   wire [9:0]  h_div;
    wire [31:0] h_arg, h_timeout, h_dma;
    wire [5:0]  h_cmd;
    wire [2:0]  h_setting, h_data_start;
@@ -98,6 +108,12 @@ module sd_periph (
    // ---- registers, system clock
    reg [1:0]   l_align;
    reg [7:0]   l_div;
+   reg         l_div_raw;                   // register 1, bit 8: the divider is of clk_sd as it stands
+   reg [9:0]   l_divf;                      // the divider of clk_sd that gives the SD clock register 1 asks for
+   reg [1:0]   l_cap;                       // register 12: when the card's lines are kept
+   // (n + 1) * SD_NUM / SD_DEN, rounded up, less one: by the ratio as a 16-bit binary fraction
+   localparam [31:0] DIV_K = (SD_NUM * 65536 + SD_DEN - 1) / SD_DEN;
+   wire [31:0] l_div_x = ({24'd0, l_div} + 32'd1) * DIV_K + 32'h0000_ffff;
    reg [31:0]  l_cmd_arg, l_cmd_timeout;
    reg [5:0]   l_cmd_i;
    reg [2:0]   l_data_start, l_cmd_setting;
@@ -109,7 +125,7 @@ module sd_periph (
    reg [31:0]  l_dma;                       // the data's address in main memory; bit 0: DMA
    // what the host runs on: these registers, or the standard set's sequencer
    wire [1:0]  sd_align_reg       = std ? 2'd0 : l_align;
-   wire [7:0]  sd_div_reg         = std ? h_div : l_div;
+   wire [9:0]  sd_div_reg         = std ? h_div : l_divf;
    wire [31:0] sd_cmd_arg_reg     = std ? h_arg : l_cmd_arg;
    wire [31:0] sd_cmd_timeout_reg = std ? h_timeout : l_cmd_timeout;
    wire [5:0]  sd_cmd_i_reg       = std ? h_cmd : l_cmd_i;
@@ -122,13 +138,14 @@ module sd_periph (
    wire [11:0] sd_blksize_reg     = std ? h_blksize : l_blksize;
    wire [31:0] sd_dma_reg         = std ? h_dma : l_dma;
    reg         sd_detect_reg;
-   wire [31:0] sd_status;
+   wire [31:0] sd_status;                   // (on clk_sd)
+   wire [31:0] sd_status_s;                 // the same on the system clock: "back to the system clock", below
    wire        drained;                     // (DMA, below) what was read from the card is all in memory
 
    always @(posedge clk)
      if (rst)
        begin
-          l_align <= 0; l_div <= 8'd255; l_cmd_arg <= 0; l_cmd_i <= 0;
+          l_align <= 0; l_div <= 8'd255; l_div_raw <= 1'b0; l_divf <= 10'h3ff; l_cap <= CAP_DLY; l_cmd_arg <= 0; l_cmd_i <= 0;
           l_data_start <= 0; l_cmd_setting <= 0; l_cmd_start <= 0;
           l_reset <= 0; l_clk_rst <= 0; l_data_rst <= 0; l_cmd_rst <= 0;
           l_blkcnt <= 0; l_blksize <= 0; l_cmd_timeout <= 0;
@@ -136,8 +153,9 @@ module sd_periph (
        end
      else
        begin
-          sd_irq_stat_reg <= {~sd_detect_reg, sd_detect_reg, sd_status[10] && drained, sd_status[8]};
+          sd_irq_stat_reg <= {~sd_detect_reg, sd_detect_reg, sd_status_s[10] && drained, sd_status_s[8]};
           irq <= std ? h_irq : |(sd_irq_en_reg & sd_irq_stat_reg);
+          l_divf <= l_div_raw ? {2'b00, l_div} : (|l_div_x[31:26]) ? 10'h3ff : l_div_x[25:16] - 10'd1;
           // whichever set of registers was written last has the host: the standard one from any write to
           // it, this one from a write to its reset register (as every driver here begins)
           if (wr_std && |be) std <= 1'b1;
@@ -145,7 +163,7 @@ module sd_periph (
           if (wr_reg)
             case (addr[3:0])
               0: l_align <= wdata[1:0];
-              1: l_div <= wdata[7:0];
+              1: {l_div_raw, l_div} <= wdata[8:0];
               2: l_cmd_arg <= wdata[31:0];
               3: l_cmd_i <= wdata[5:0];
               4: {l_data_start, l_cmd_setting} <= wdata[5:0];
@@ -156,16 +174,42 @@ module sd_periph (
               9: l_cmd_timeout <= wdata[31:0];
               10: l_dma <= {wdata[31:3], 2'b00, wdata[0]};
               11: sd_irq_en_reg <= wdata[3:0];
+              12: l_cap <= wdata[1:0];
               15: to_led <= wdata[21:0];
               default:;
             endcase
        end
 
-   // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
-   // (it is never stopped while it is on)
-   wire        sd_rise, sd_fall, sd_pad, blk_go;
+   // ---- from here to the buffer, everything is on clk_sd (the SD side). What the registers above say comes
+   // across through sd_cfg_sync (below): a value is taken when it has been the same for two cycles of clk_sd,
+   // so each register arrives whole, a few cycles late. The software, and the standard set's sequencer, write
+   // a command's registers first and start it afterwards, as they always have.
+   wire        blk_go;                      // (DMA, below) the next block may be begun
    wire        sd_hold;                     // (DMA, below) the clock waits for the memory: the standard's registers only
-   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_PAD(sd_pad), .RISE(sd_rise), .FALL(sd_fall));
+   wire [3:0]  q_rst;                       // {sd_reset, clock on, data runs, command runs}
+   wire        q_start, q_dma, q_blk_go, q_hold;
+   wire [5:0]  q_ds;
+   wire [7:0]  q_cmd;
+   wire [31:0] q_arg, q_timeout;
+   wire [15:0] q_blkcnt;
+   wire [11:0] q_blksize;
+   wire [9:0]  q_div;
+   wire [1:0]  q_cap;
+   sd_cfg_sync #(.W(4))  x_rst  (.clk(clk_sd), .d({sd_reset, sd_clk_rst, sd_data_rst, sd_cmd_rst}), .q(q_rst));
+   sd_cfg_sync #(.W(1))  x_st   (.clk(clk_sd), .d(sd_cmd_start_reg), .q(q_start));
+   sd_cfg_sync #(.W(6))  x_ds   (.clk(clk_sd), .d({sd_data_start_reg, sd_cmd_setting_reg}), .q(q_ds));
+   sd_cfg_sync #(.W(8))  x_cmd  (.clk(clk_sd), .d({sd_align_reg, sd_cmd_i_reg}), .q(q_cmd));
+   sd_cfg_sync #(.W(32)) x_arg  (.clk(clk_sd), .d(sd_cmd_arg_reg), .q(q_arg));
+   sd_cfg_sync #(.W(32)) x_tmo  (.clk(clk_sd), .d(sd_cmd_timeout_reg), .q(q_timeout));
+   sd_cfg_sync #(.W(16)) x_cnt  (.clk(clk_sd), .d(sd_blkcnt_reg), .q(q_blkcnt));
+   sd_cfg_sync #(.W(13)) x_siz  (.clk(clk_sd), .d({sd_dma_reg[0], sd_blksize_reg}), .q({q_dma, q_blksize}));
+   sd_cfg_sync #(.W(12)) x_div  (.clk(clk_sd), .d({l_cap, sd_div_reg}), .q({q_cap, q_div}));
+   sd_cfg_sync #(.W(2))  x_go   (.clk(clk_sd), .d({sd_hold, blk_go}), .q({q_hold, q_blk_go}));
+   wire        s_clk_on = q_rst[2], s_data_run = q_rst[1], s_cmd_run = q_rst[0];
+
+   // ---- the SD clock: clk_sd divided, running only while it is switched on (register 6, bit 2)
+   wire        sd_rise, sd_fall, sd_pad;
+   sd_periph_clk sd_clk_div (.CLK(clk_sd), .DIVIDER(q_div), .RST(!s_clk_on), .HOLD(q_hold), .SD_PAD(sd_pad), .RISE(sd_rise), .FALL(sd_fall));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -175,35 +219,40 @@ module sd_periph (
    reg [5:0]   sd_cmd_i_s;
    reg [31:0]  sd_cmd_arg, sd_cmd_timeout;
    reg         sd_cmd_start;
-   always @(posedge clk) if (sd_rise)
+   always @(posedge clk_sd) if (sd_rise)
      begin
-        sd_align <= sd_align_reg;
-        sd_cmd_arg <= sd_cmd_arg_reg;
-        sd_cmd_i_s <= sd_cmd_i_reg;
-        {sd_data_start, sd_cmd_setting} <= {sd_data_start_reg, sd_cmd_setting_reg};
-        sd_cmd_start <= sd_cmd_start_reg;
-        sd_blkcnt <= sd_blkcnt_reg;
-        sd_blksize <= sd_blksize_reg;
-        sd_cmd_timeout <= sd_cmd_timeout_reg;
+        {sd_align, sd_cmd_i_s} <= q_cmd;
+        sd_cmd_arg <= q_arg;
+        {sd_data_start, sd_cmd_setting} <= q_ds;
+        sd_cmd_start <= q_start;
+        sd_blkcnt <= q_blkcnt;
+        sd_blksize <= q_blksize;
+        sd_cmd_timeout <= q_timeout;
      end
 
    // ---- the card's lines in
-   reg [1:0]   cmd_sync;
-   reg [3:0]   dat_sync0, dat_sync1;
+   (* ASYNC_REG = "TRUE" *) reg [1:0]   cmd_sync;
+   (* ASYNC_REG = "TRUE" *) reg [3:0]   dat_sync0, dat_sync1;
    reg         cmd_cap, cmd_sync2, cmd_sync3;
    reg [3:0]   dat_sync2, dat_sync3;
-   // each line as the majority of its last three system-clock samples: a spike of one sample is not seen
+   // each line as the majority of its last three samples: a spike of one sample is not seen
    wire        cmd_maj = (cmd_sync[1] & cmd_sync2) | (cmd_sync[1] & cmd_sync3) | (cmd_sync2 & cmd_sync3);
    wire [3:0]  dat_maj = (dat_sync1 & dat_sync2) | (dat_sync1 & dat_sync3) | (dat_sync2 & dat_sync3);
    reg [3:0]   dat_cap;
-   always @(posedge clk)
+   // The card puts a bit out when its clock falls, which is where the host's rises. It is kept q_cap cycles of
+   // clk_sd after the host's next rising edge (0 to 3: before the falling edge, where the controller takes it
+   // in): with a fast clock the bit's way out through the level shifter and back takes a good part of an SD
+   // clock, and the samples the majority is of should lie where the bit stands, not where it arrives.
+   reg [2:0]   rise_d;
+   wire        cap_now = q_cap == 2'd0 ? sd_rise : rise_d[q_cap - 2'd1];
+   always @(posedge clk_sd)
      begin
         cmd_sync  <= {cmd_sync[0], sd_cmd_i};
         dat_sync0 <= sd_dat_i;
         dat_sync1 <= dat_sync0;
-        // what the card sent on the SD clock that is ending, for the controller to take in the one beginning
         cmd_sync2 <= cmd_sync[1]; cmd_sync3 <= cmd_sync2; dat_sync2 <= dat_sync1; dat_sync3 <= dat_sync2;
-        if (sd_rise) begin cmd_cap <= cmd_maj; dat_cap <= dat_maj; end
+        rise_d <= {rise_d[1:0], sd_rise};
+        if (cap_now) begin cmd_cap <= cmd_maj; dat_cap <= dat_maj; end
      end
 
    // ---- the controller
@@ -220,11 +269,11 @@ module sd_periph (
    assign sd_status[3:0] = 4'b0;
 
    sd_top sdtop(
-       .sd_clk     (clk),
+       .sd_clk     (clk_sd),
        .sd_rise_i  (sd_rise),
        .sd_fall_i  (sd_fall),
-       .cmd_rst    (~(sd_cmd_rst&rstn)),
-       .data_rst   (~(sd_data_rst&rstn)),
+       .cmd_rst    (!s_cmd_run),
+       .data_rst   (!s_data_run),
        .setting_i  (sd_cmd_setting),
        .timeout_i  (sd_cmd_timeout),
        .cmd_i      (sd_cmd_i_s),
@@ -237,7 +286,7 @@ module sd_periph (
        .sd_data_i  (data_out_tx),
        .sd_dat_to_host(dat_cap),
        .sd_cmd_to_host(cmd_cap),
-       .sd_blk_go_i(blk_go),
+       .sd_blk_go_i(q_blk_go),
        .finish_cmd_o(sd_cmd_finish),
        .finish_data_o(sd_data_finish),
        .response0_o(sd_cmd_response[38:7]),
@@ -266,16 +315,16 @@ module sd_periph (
    // ---- the pads: the clock driven only while it is on; the data lines high through command 0
    wire        cmd0_hold = cmd_oe && sd_cmd_i_s == 6'd0 && !dat_oe;
    assign sd_clk_o  = sd_pad;
-   assign sd_clk_oe = sd_clk_rst;
+   assign sd_clk_oe = s_clk_on;
    assign sd_cmd_o  = cmd_to_mem;
    assign sd_cmd_oe = cmd_oe;
    assign sd_dat_o  = cmd0_hold ? 4'hf : dat_to_mem;
    assign sd_dat_oe = dat_oe || cmd0_hold;
 
-   // ---- the buffer, 512 doublewords: the SD side on the falling edge of the SD clock, the other on clk
+   // ---- the buffer, 512 doublewords: the SD side (clk_sd) on the falling edge of the SD clock, the other on clk
    // (the processor's, or, in a DMA transfer, the mover's below)
    reg         sd_xfr_addr_prev;
-   always @(posedge clk) if (sd_fall && tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
+   always @(posedge clk_sd) if (sd_fall && tx_rd) sd_xfr_addr_prev <= sd_xfr_addr[0];
    wire [63:0] douta, doutb;
    wire [31:0] swapbein = {data_in_rx[7:0], data_in_rx[15:8], data_in_rx[23:16], data_in_rx[31:24]};
    wire        dma = sd_dma_reg[0];
@@ -286,7 +335,7 @@ module sd_periph (
    reg  [8:0]  mv_addr;
    reg  [63:0] mv_q;
    sd_periph_buf sd_buf (
-       .clka(clk), .ena((tx_rd | rx_wr_en) && sd_fall), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
+       .clka(clk_sd), .ena((tx_rd | rx_wr_en) && sd_fall), .wea(rx_wr), .addra(sd_xfr_addr[9:1]), .dina({swapbein, swapbein}), .douta(douta),
        .clkb(clk), .enb(buf_en | mv_en), .web(mv_en ? {8{mv_we}} : buf_we), .addrb(mv_en ? mv_addr : addr[8:0]),
        .dinb(mv_en ? mv_q : wdata), .doutb(doutb));
 
@@ -308,17 +357,26 @@ module sd_periph (
    // A block of fewer than 512 bytes (what a card says of itself: 8 or 64 bytes, one block) goes the same way,
    // from the head of the buffer: its last 32-bit word and its last doubleword are these.
    wire [11:0] blksz_m1 = sd_blksize_reg - 12'd1;
-   wire [6:0]  last_w   = blksz_m1[8:2];
    wire [5:0]  last_dw  = blksz_m1[8:3];
-   reg         rxb_tgl;                     // a block has been received: its last word is in the buffer
-   always @(posedge clk or posedge rst)
-     if (rst) rxb_tgl <= 1'b0;
-     else if (sd_fall && rx_wr_en && dma && sd_xfr_addr[6:0] == last_w) rxb_tgl <= ~rxb_tgl;
+   // The SD side says "a block has been received" (its last word is in the buffer) and "a block has been
+   // begun" (the transfer count has left zero) by turning a flip-flop over; the mover sees each turn two
+   // cycles of clk later.
+   wire [11:0] s_blksz_m1 = sd_blksize - 12'd1;
+   reg         rxb_tgl_sd = 1'b0, txb_tgl_sd = 1'b0, cnt_nz_sd = 1'b0;
+   always @(posedge clk_sd)
+     begin
+        if (sd_fall && rx_wr_en && q_dma && sd_xfr_addr[6:0] == s_blksz_m1[8:2]) rxb_tgl_sd <= ~rxb_tgl_sd;
+        cnt_nz_sd <= sd_transf_cnt != 16'd0;
+        if (sd_transf_cnt != 16'd0 && !cnt_nz_sd) txb_tgl_sd <= ~txb_tgl_sd;
+     end
+   (* ASYNC_REG = "TRUE" *) reg [1:0] rxb_x, txb_x;
+   always @(posedge clk) begin rxb_x <= {rxb_x[0], rxb_tgl_sd}; txb_x <= {txb_x[0], txb_tgl_sd}; end
+   wire        rxb_tgl = rxb_x[1], txb_tgl = txb_x[1];
    localparam  MV_IDLE = 3'd0, MV_FRD = 3'd1, MV_FWAIT = 3'd2, MV_FWR = 3'd3, MV_DRD = 3'd4, MV_DWR = 3'd5;
    reg  [2:0]  mv;
    reg  [15:0] fb, hb, rb, db;              // blocks: fetched, begun by the controller; received, carried to memory
    reg  [5:0]  dw;                          // the doubleword of the block the mover is at
-   reg         rxb_seen, cnt_nz;
+   reg         rxb_seen, txb_seen;
    // (simulation only, +sdslow=N: the mover rests N cycles after each doubleword, as a memory port that is
    // busy elsewhere would make it; with N large the controller has to wait for blocks and end reads short)
    reg  [15:0] mv_slow;
@@ -335,7 +393,6 @@ module sd_periph (
    wire        dma_wr   = sd_data_start_reg[0];                    // memory to card
    wire        dma_rd   = sd_data_start_reg[1];
    wire        dma_run  = dma && sd_data_rst && sd_clk_rst;
-   wire        cnt0     = sd_transf_cnt == 16'd0;
    wire [15:0] ahead    = fb - hb;          // fetched and not begun
    wire [15:0] behind   = rb - db;          // received and not yet in memory
    wire        fill_go  = dma_run && dma_wr && fb != sd_blkcnt_reg && ahead < 16'd7;
@@ -357,14 +414,13 @@ module sd_periph (
    always @(posedge clk)
      if (rst || !dma_run)
        begin
-          mv <= MV_IDLE; fb <= 0; hb <= 0; rb <= 0; db <= 0; dw <= 0; rxb_seen <= rxb_tgl; cnt_nz <= 1'b0;
+          mv <= MV_IDLE; fb <= 0; hb <= 0; rb <= 0; db <= 0; dw <= 0; rxb_seen <= rxb_tgl; txb_seen <= txb_tgl;
           mv_en <= 1'b0; mv_we <= 1'b0; mv_slow <= 0;
        end
      else
        begin
           mv_en <= 1'b0; mv_we <= 1'b0;
-          cnt_nz <= !cnt0;
-          if (dma_wr && !cnt0 && !cnt_nz) hb <= hb + 16'd1;
+          if (txb_tgl != txb_seen) begin txb_seen <= txb_tgl; if (dma_wr) hb <= hb + 16'd1; end
           if (rxb_tgl != rxb_seen) begin rxb_seen <= rxb_tgl; rb <= rb + 16'd1; end
           case (mv)
             MV_IDLE:
@@ -380,22 +436,40 @@ module sd_periph (
           endcase
        end
 
-   // ---- status and responses back to the system clock
+   // ---- status and responses back to the system clock: each through two flip-flops, and the two "finished"
+   // bits through two more, so that when the system clock's side sees a command or its data finished, the
+   // answer, the counts and the CRC flags that finished with it are all there
+   (* ASYNC_REG = "TRUE" *) reg [133:0] rsp_x;
+   (* ASYNC_REG = "TRUE" *) reg [31:0]  st_x, cw_x, dw_x;
+   (* ASYNC_REG = "TRUE" *) reg [47:0]  pk_x;
+   (* ASYNC_REG = "TRUE" *) reg [15:0]  tc_x;
+   (* ASYNC_REG = "TRUE" *) reg [9:0]   xa_x;
+   (* ASYNC_REG = "TRUE" *) reg [4:0]   lv_x, lv_s;
+   (* ASYNC_REG = "TRUE" *) reg [2:0]   tick_x;
+   reg         sd_tgl = 1'b0;               // turns over at each rising edge of the SD clock
+   always @(posedge clk_sd) if (sd_rise) sd_tgl <= ~sd_tgl;
    reg [133:0] sd_cmd_response_reg;
-   reg [31:0]  sd_status_reg, sd_cmd_wait_reg, sd_data_wait_reg;
+   reg [31:0]  sd_status_reg, sd_status_2, sd_cmd_wait_reg, sd_data_wait_reg;
    reg [47:0]  sd_cmd_packet_reg;
    reg [15:0]  sd_transf_cnt_reg;
    reg [9:0]   sd_xfr_addr_reg;
    reg [31:0]  sd_cmd_resp_sel;
+   reg [1:0]   fin_c, fin_d;
+   assign sd_status_s = {sd_status_2[31:11], fin_d[1], sd_status_2[9], fin_c[1], sd_status_2[7:0]};
+   wire        sd_tick = tick_x[2] ^ tick_x[1];        // an SD clock has begun (while it is not faster than clk / 2)
    always @(posedge clk)
      begin
-        sd_status_reg <= {sd_status[31:11], sd_status[10] && drained, sd_status[9:0]};
-        sd_cmd_response_reg <= sd_cmd_response;
-        sd_cmd_wait_reg <= sd_cmd_wait;
-        sd_data_wait_reg <= sd_data_wait;
-        sd_cmd_packet_reg <= sd_cmd_packet;
-        sd_transf_cnt_reg <= sd_transf_cnt;
-        sd_xfr_addr_reg <= sd_xfr_addr;
+        st_x <= sd_status; sd_status_2 <= st_x;
+        fin_c <= {fin_c[0], sd_status_2[8]}; fin_d <= {fin_d[0], sd_status_2[10]};
+        sd_status_reg <= {sd_status_s[31:11], sd_status_s[10] && drained, sd_status_s[9:0]};
+        rsp_x <= sd_cmd_response; sd_cmd_response_reg <= rsp_x;
+        cw_x <= sd_cmd_wait; sd_cmd_wait_reg <= cw_x;
+        dw_x <= sd_data_wait; sd_data_wait_reg <= dw_x;
+        pk_x <= sd_cmd_packet; sd_cmd_packet_reg <= pk_x;
+        tc_x <= sd_transf_cnt; sd_transf_cnt_reg <= tc_x;
+        xa_x <= sd_xfr_addr; sd_xfr_addr_reg <= xa_x;
+        lv_x <= {cmd_cap, dat_cap}; lv_s <= lv_x;
+        tick_x <= {tick_x[1:0], sd_tgl};
         sd_detect_reg <= sd_detect;
      end
    always @(*)
@@ -415,7 +489,7 @@ module sd_periph (
       13: sd_cmd_resp_sel = {22'b0, sd_xfr_addr_reg};
       14: sd_cmd_resp_sel = {28'b0, sd_irq_stat_reg};
       16: sd_cmd_resp_sel = {30'b0, sd_align_reg};
-      17: sd_cmd_resp_sel = {24'b0, sd_div_reg};
+      17: sd_cmd_resp_sel = {22'b0, sd_div_reg};
       18: sd_cmd_resp_sel = sd_cmd_arg_reg;
       19: sd_cmd_resp_sel = {26'b0, sd_cmd_i_reg};
       20: sd_cmd_resp_sel = {26'b0, sd_data_start_reg, sd_cmd_setting_reg};
@@ -426,18 +500,19 @@ module sd_periph (
       25: sd_cmd_resp_sel = sd_cmd_timeout_reg;
       26: sd_cmd_resp_sel = sd_dma_reg;
       27: sd_cmd_resp_sel = {28'b0, sd_irq_en_reg};
+      28: sd_cmd_resp_sel = {30'b0, l_cap};
       default: sd_cmd_resp_sel = 32'HDEADBEEF;
      endcase
 
    // ---- the standard host controller's register set
-   sdhci_regs u_std (
+   sdhci_regs #(.FAST_N(FAST_N), .BASE_MHZ(BASE_MHZ)) u_std (
        .clk, .rst, .wr(wr_std), .dw(addr[4:0]), .be, .wdata, .rdata(h_rdata), .irq(h_irq),
        .o_div(h_div), .o_arg(h_arg), .o_cmd(h_cmd), .o_setting(h_setting), .o_data_start(h_data_start), .o_start(h_start),
        .o_rst(h_rst), .o_blkcnt(h_blkcnt), .o_blksize(h_blksize), .o_timeout(h_timeout), .o_dma(h_dma),
-       .sd_rise, .status(sd_status_reg),
+       .sd_rise(sd_tick), .status(sd_status_reg),
        .resp({1'b0, sd_cmd_response_reg[133:103], sd_cmd_response_reg[102:71], sd_cmd_response_reg[70:39], sd_cmd_response_reg[38:7]}),
        .cmd_wait(sd_cmd_wait_reg), .data_wait(sd_data_wait_reg), .blocks_done(dma_wr ? hb : db),
-       .dat_level(dat_cap), .cmd_level(cmd_cap));
+       .dat_level(lv_s[3:0]), .cmd_level(lv_s[4]));
 
    always @(posedge clk)
      if (rst) begin busy <= 1'b0; ack <= 1'b0; end
@@ -458,22 +533,38 @@ endmodule
 // CLK at a time, so that neither half of an SD clock is ever shorter than it should be.
 module sd_periph_clk (
     input  wire       CLK,
-    input  wire [7:0] DIVIDER,
+    input  wire [9:0] DIVIDER,
     input  wire       RST,
     input  wire       HOLD,       // the clock waits where it is: no RISE, no FALL, the pad as it stands
     output reg        SD_PAD,
     output wire       RISE,
     output wire       FALL
 );
-   reg [7:0] ClockDiv;
+   reg [9:0] ClockDiv;
    reg       SD_CLK_O;           // the host's SD clock phase
    assign RISE = !RST && !HOLD && ClockDiv == DIVIDER && !SD_CLK_O;
    assign FALL = !RST && !HOLD && ClockDiv == DIVIDER && SD_CLK_O;
    always @(posedge CLK or posedge RST)
-     if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; SD_PAD <= 1; end
+     if (RST) begin ClockDiv <= 10'd0; SD_CLK_O <= 0; SD_PAD <= 1; end
      else if (HOLD) ;
      else if (ClockDiv == DIVIDER) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; SD_PAD <= SD_CLK_O; end
-     else ClockDiv <= ClockDiv + 8'h1;
+     else ClockDiv <= ClockDiv + 10'h1;
+endmodule
+
+// A register on its way to the SD side's clock: taken when it has been the same for two cycles there, so that it
+// arrives whole however its bits' paths differ (they leave on one edge of the other clock).
+module sd_cfg_sync #(parameter integer W = 1) (
+    input  wire         clk,
+    input  wire [W-1:0] d,
+    output reg  [W-1:0] q = {W{1'b0}}
+);
+   (* ASYNC_REG = "TRUE" *) reg [W-1:0] r1 = {W{1'b0}}, r2 = {W{1'b0}};
+   reg [W-1:0] r3 = {W{1'b0}};
+   always @(posedge clk)
+     begin
+        r1 <= d; r2 <= r1; r3 <= r2;
+        if (r2 == r3) q <= r3;
+     end
 endmodule
 
 // The buffer: a true dual-port memory of 512 doublewords with byte write enables. Both ports read the old contents on a write, with the output registered once.

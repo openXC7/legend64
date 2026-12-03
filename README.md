@@ -145,6 +145,32 @@ past the page cache at 4.2 MB/s (lowRISC's driver: 4.1), 16 MiB written at 2.7 M
 bytes written twice and read back from the card with the same MD5. No faster, then: the card's clock is the
 same 9.375 MHz.
 
+## The card's clock on the board's 200 MHz
+
+From bitstream 00003021 the SD side of `sd_periph.sv` (the clock divider, the sampling of the card's lines, the
+engines of `sd_top` and their port of the buffer) is on its own clock, `clk_sd`: the board's 200 MHz, which
+was already on a clock buffer as the frequency counter's reference and which the constraints already hold
+unrelated to the system clock. No MMCM was added. The card's clock is that clock divided, at its fastest by 8:
+25 MHz, taken eight times a bit as before, where the system clock / 8 was 9.375 MHz. The registers, the DMA
+mover and the standard register set stay on the system clock. Between the two:
+
+* a register on its way to the SD side is taken when it has stood the same for two cycles of `clk_sd`
+  (`sd_cfg_sync`), so it arrives whole; a command's registers are written before it is started, as ever;
+* status, answer and counts come back through two flip-flops, the two "finished" bits through two more, so
+  that what finished with them is there when they are seen;
+* "a block received", "a block begun" and "an SD clock has begun" are flip-flops that turn over.
+
+Register 1 still means a divider of the system clock (the host works out the divider of `clk_sd` that gives
+that clock or the next slower: lowRISC's driver and the monitor run the card at 9 MHz as before); with bit 8
+set it is the divider of `clk_sd` itself. The standard registers say a base clock of 25 MHz, and Linux's
+`sdhci` takes it. Register 12 (two bits, read at 28) is the number of cycles of `clk_sd` after the SD clock's
+rising edge at which the card's lines are kept, 2 as built: at 25 MHz the bit's way out through the level
+shifter and back is a good part of an SD clock.
+
+75 MHz and 200 MHz both met (worst slack +0.332 ns and +0.433 ns, hold +0.059 ns). In the simulation the SD
+side's clock is 8/3 of the system clock and a little off, so that the two slide past each other (`+sdsame`:
+one clock): the monitor's tests and Linux started from the card pass as above.
+
 ## The text display on HDMI
 
 lowRISC's display (`fstore2`: 128 columns of 16-bit cells, a character with its colour and its background's

@@ -29,6 +29,13 @@ module tb #(
   logic clk = 0, mac_clk = 0, rst = 1;
   always #10 clk = ~clk;        // 50 MHz
   always #4 mac_clk = ~mac_clk; // 125 MHz
+  // the SD side's clock: 8/3 of the system clock, as the board's 200 MHz is of 75, a little off so that the
+  // two slide past each other (+sdsame: the system clock itself)
+  logic clk_sd_free = 0;
+  bit   sd_same;
+  initial sd_same = $test$plusargs("sdsame");
+  always #3.74 clk_sd_free = ~clk_sd_free;
+  wire  clk_sd = sd_same ? clk : clk_sd_free;
   logic         mem_req, mem_we, mem_ack = 0;
   logic [23:0]  mem_addr;
   logic [511:0] mem_wdata, mem_rdata;
@@ -89,8 +96,8 @@ module tb #(
 
   wire         s_clk_o, s_clk_oe;
   assign       s_clk = s_clk_oe ? s_clk_o : 1'b1;
-  sd_periph u_sd (
-      .clk, .rst,
+  sd_periph #(.SD_NUM(8), .SD_DEN(3), .FAST_N(8'd3), .BASE_MHZ(8'd25), .CAP_DLY(2'd2)) u_sd (
+      .clk, .rst, .clk_sd,
       .req(soc_dcsr_req && sd_sel), .we(dcsr_we), .addr(dcsr_addr[12:1]), .be(dcsr_be), .wdata(dcsr_wdata64),
       .ack(sd_ack), .rdata(sd_q), .irq(sd_irq), .to_led(),
       .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
