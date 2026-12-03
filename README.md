@@ -26,6 +26,7 @@ which is the SD section of `periph_soc.sv` on legend64's register port; and its 
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
 | `linux/lowrisc_con.c`, `linux/lowrisc_fb.c` | Linux 6.18: the console on the display's text; the frame buffer of its graphics |
 | `linux/fbtest.c` | a test picture and a moving one on `/dev/fb0` |
+| `linux/vplasma.c` | a plasma on `/dev/fb0` drawn by a C loop and by the vector extension in turn |
 
 Memory map: the SD host's registers are doublewords at `0x4000_8000` (the register numbers of
 lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. The display's text is at
@@ -174,6 +175,22 @@ There is no keyboard or mouse yet: lowRISC's were on Bluetooth, through a second
 A program built on another machine may want a C library made for RV64GC, or none (`fbtest.c` has none): the
 cross library of a recent distribution uses instructions this core does not have.
 
+## The vector extension
+
+`make bitstream` builds the core with legend64's vector unit (V 1.0, 128-bit registers; `RVV=0` leaves it out),
+beside the second issue slot: bitstream 00003019, 75 MHz, timing met with 0.060 ns to spare, about 10,700
+LUTs more than 00003018. It is the one in the board's flash, and the card's `legend64/` has a kernel with
+`CONFIG_RISCV_ISA_V` and a device tree with `v` (`RVV=1 VIDEO=lowrisc-fb` to legend64's `linux/build-dtb.sh`),
+so the board comes up from power-on with `v` in `/proc/cpuinfo` and the frame buffer console.
+
+Under that Debian, against the same loops in C at `-O2` for RV64GC (legend64's `sw/vbench/vdemo.c`, 4096
+elements, results compared): 32-bit add 2.4 to 2.7 times as fast, 32-bit `y += a x` 1.1 to 1.2, the same in
+doubles 1.0 to 1.3, a 16 KiB copy the same. `linux/vplasma.c` is the graphics that gains most: a moving
+plasma on `/dev/fb0`, each line `wave1[x + a] + wave2[x + b] + c` on bytes, 128 pixels a vector instruction at
+LMUL 8, written straight into the frame buffer; it draws five seconds with the C loop and five with the vector
+one in turn and writes each one's frame rate on the screen. Measured: 8.2 frames a second scalar, 49.5 vector
+(six times), with the two pictures the same to the pixel.
+
 In simulation (`make sim-video`, then `build/sim-video/video_tb +ppm=<file>`) text is written through the
 register port and a frame is measured at the pins: 1328 x 806 clocks, a picture of 1024 x 768, the syncs' lengths
 and place, the set-up's I2C messages; the frame is written out as a picture. Then the frame buffer is written
@@ -182,4 +199,4 @@ the display beside the SD host: the monitor's prompt must be on its screen at th
 screen), and its `v` must find the frame buffer right and leave its picture there.
 
     make sim         # then, in the legend64 checkout: <this directory>/build/sim/sd_tb   (+nosd: an empty slot)
-    make bitstream   # build/out/chip_top.bit, 75 MHz, dual issue
+    make bitstream   # build/out/chip_top.bit, 75 MHz, dual issue, vector unit (RVV=0: without)

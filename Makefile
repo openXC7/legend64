@@ -12,8 +12,10 @@ LEGEND64_TOOLS ?= $(HOME)/riscv
 LITEDRAM ?= $(LEGEND64_TOOLS)/fpga/litedram/build75
 PERIOD   ?= 13.333
 CLK_HZ   ?= 75000000
-BUILD_ID ?= 00003018
+BUILD_ID ?= 00003019
 DUAL     ?= 1
+# the vector extension in the core (legend64's rtl/legend64_vec.sv)
+RVV      ?= 1
 VIVADO   ?= /opt/Xilinx/Vivado/2020.2/bin/vivado
 ETH      ?= $(LEGEND64_TOOLS)/third_party/synthgui/projects/vc707_ethmin-src
 here := $(abspath .)
@@ -32,7 +34,7 @@ sim-video:
 
 bitstream: monitor
 	@mkdir -p $(OUT)/out
-	cd $(LEGEND64) && LEGEND_ETH=$(ETH) LEGEND_LITEDRAM=$(LITEDRAM) LEGEND_BOOT_HEX=$(OUT)/boot.hex LEGEND_DUAL=$(DUAL) \
+	cd $(LEGEND64) && LEGEND_ETH=$(ETH) LEGEND_LITEDRAM=$(LITEDRAM) LEGEND_BOOT_HEX=$(OUT)/boot.hex LEGEND_DUAL=$(DUAL) LEGEND_RVV=$(RVV) \
 	  $(VIVADO) -mode batch -nojournal -log $(OUT)/out/vivado.log -source $(here)/script/build.tcl \
 	  -tclargs $(LEGEND64) $(OUT)/out $(PERIOD) $(CLK_HZ) $(BUILD_ID) litedram 14 8 8 12 1 > $(OUT)/out/vivado.out 2>&1
 	@grep -a "STAGE" $(OUT)/out/vivado.out | grep -v puts

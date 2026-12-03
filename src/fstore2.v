@@ -89,6 +89,7 @@ module fstore2 #(
    wire [63:0]                   fb_dout;
 
    reg [23:0]                    palette[0:15];
+   reg [23:0]                    gpalette[0:255];   // (the graphics' colours; declared before its use above)
 
    // ---- the text: 2048 doublewords, four cells in each; the pixel side reads, the bus side reads and writes
    reg [63:0]                    text[0:2047];
@@ -295,7 +296,6 @@ module fstore2 #(
      end
 
    // ---- graphics: the frame buffer and its 256 colours
-   reg [23:0] gpalette[0:255];
    always @(posedge clk)
      if (web && enb && addrb[14] && ~addrb[13] && addrb[11])
        gpalette[addrb[10:3]] <= dinb[23:0];

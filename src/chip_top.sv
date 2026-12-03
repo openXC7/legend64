@@ -69,7 +69,8 @@ module chip_top #(
     parameter bit          LATE_ALU         = 1'b1,  // with DUAL_ISSUE: see legend64
     parameter bit          LINKED_MEM       = 1'b1,  // with DUAL_ISSUE: see legend64
     parameter bit          SDCARD           = 1'b1,  // the SD card slot (sd_periph.sv); 0: its pins are left alone
-    parameter bit          VIDEO            = 1'b1   // the text display on HDMI (video_periph.sv); 0: its pins are idle
+    parameter bit          VIDEO            = 1'b1,  // the text display on HDMI (video_periph.sv); 0: its pins are idle
+    parameter bit          RVV              = 1'b0   // the core has the vector extension (legend64_vec.sv, VLEN 128)
 ) (
     input  wire        sys_clk_p,
     input  wire        sys_clk_n,
@@ -351,7 +352,7 @@ module chip_top #(
   legend64_soc #(.DCSR_AW(21), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
-                .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM)) u_soc (
+                .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .RVV(RVV)) u_soc (
       .clk(clk_sys), .rst(rst_sys), .ddr_ready(ddr_ready || LITEDRAM), .ddr_soft(LITEDRAM),
       .clk_meas_hz,
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,
