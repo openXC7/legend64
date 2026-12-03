@@ -16,13 +16,13 @@ enum { SDH_SDMA = 0x00, SDH_BLKSZ = 0x04, SDH_BLKCNT = 0x06, SDH_ARG = 0x08, SDH
 enum { SDH_R0 = 0x00, SDH_R2 = 0x09, SDH_R3 = 0x02, SDH_R1 = 0x1a, SDH_R1B = 0x1b, SDH_DATA = 0x20 };
 // transfer mode
 enum { SDH_T_DMA = 1, SDH_T_COUNT = 2, SDH_T_READ = 0x10, SDH_T_MULTI = 0x20 };
-static uint32_t sdh_r[4];
+static uint32_t sdh_r[4], sdh_bs = 512;   // the answer; the block size of the next data
 // 0, or the error interrupt status (0x8000: nothing came)
 static int sdh_cmd(uint32_t cmd, uint32_t arg, uint32_t how, uint32_t tmode, uint32_t blocks, uint64_t mem) {
   uint32_t st;
   for (uint64_t t0 = MTIME; SDH32(SDH_PRESENT) & 3; ) if (MTIME - t0 > CLOCK_HZ) return 0x8000;
   SDH16(SDH_INT) = 0xffff; SDH16(SDH_ERR) = 0xffff;
-  if (how & SDH_DATA) { SDH32(SDH_SDMA) = (uint32_t)mem; SDH16(SDH_BLKSZ) = 512 | 7 << 12; SDH16(SDH_BLKCNT) = blocks; }
+  if (how & SDH_DATA) { SDH32(SDH_SDMA) = (uint32_t)mem; SDH16(SDH_BLKSZ) = sdh_bs | 7 << 12; SDH16(SDH_BLKCNT) = blocks; }
   SDH32(SDH_ARG) = arg;
   SDH16(SDH_TMODE) = tmode;
   SDH16(SDH_CMD) = cmd << 8 | how;
@@ -80,9 +80,24 @@ static int sdh_test(const uint32_t *cid) {
   rca = sdh_r[0] >> 16;
   if ((e = sdh_cmd(9, rca << 16, SDH_R2, 0, 0, 0))) return sdh_fail("CMD9", e);
   if ((e = sdh_cmd(7, rca << 16, SDH_R1B, 0, 0, 0))) return sdh_fail("CMD7", e);
+  // what the card says of itself, 8 bytes on one line, by SDMA as Linux has it
+  for (int i = 0; i < 32; i++) mem[i] = 0xee;
+  sdh_bs = 8;
+  if ((e = sdh_cmd(55, rca << 16, SDH_R1, 0, 0, 0)) || (e = sdh_cmd(51, 0, SDH_R1 | SDH_DATA, SDH_T_DMA | SDH_T_READ, 1, (uint64_t)mem))) return sdh_fail("ACMD51", e);
+  if (mem[0] != 0x02 || mem[1] != 0x35 || mem[2] != 0x80 || mem[4] || mem[7]) bad++;
+  for (int i = 8; i < 32; i++) if (mem[i] != 0xee) bad++;
+  if (bad) return sdh_fail("the SCR", bad);
   if ((e = sdh_cmd(55, rca << 16, SDH_R1, 0, 0, 0)) || (e = sdh_cmd(6, 2, SDH_R1, 0, 0, 0))) return sdh_fail("ACMD6", e);
   SDH8(SDH_HOSTCTL) = 2;                     // four data lines
   sdh_clock(0);
+  // its status, 64 bytes on four lines
+  sdh_bs = 64;
+  for (int i = 0; i < 96; i++) mem[i] = 0xee;
+  if ((e = sdh_cmd(55, rca << 16, SDH_R1, 0, 0, 0)) || (e = sdh_cmd(13, 0, SDH_R1 | SDH_DATA, SDH_T_DMA | SDH_T_READ, 1, (uint64_t)mem))) return sdh_fail("ACMD13", e);
+  if (mem[0] != 0x80 || mem[8] != 0x04 || mem[10] != 0x10 || mem[12] != 0x01 || mem[13] != 0x04 || mem[63]) bad++;
+  for (int i = 64; i < 96; i++) if (mem[i] != 0xee) bad++;
+  if (bad) return sdh_fail("the SD status", bad);
+  sdh_bs = 512;
   // the four blocks the write test left at 200
   for (int i = 0; i < 2048 + 16; i++) mem[i] = 0xee;
   if ((e = sdh_cmd(18, 200 * m, SDH_R1 | SDH_DATA, SDH_T_DMA | SDH_T_COUNT | SDH_T_READ | SDH_T_MULTI, 4, (uint64_t)mem))) return sdh_fail("reading four blocks", e);
@@ -106,10 +121,29 @@ static int sdh_test(const uint32_t *cid) {
   for (int i = 0; i < 512; i++) if (mem[8192 + i] != sd_pat(300, i)) bad++;
   if (bad) return sdh_fail("the block read back", bad);
   if (before != 0 || claim != 4 || after != 0) return sdh_fail("the interrupt", claim << 8 | before << 4 | after);
+  // twelve blocks, more than the host's buffer holds, written and read back with the count sent first (CMD23)
+  for (int i = 0; i < 12 * 512; i++) { mem[0x4000 + i] = sd_pat(400 + i / 512, i % 512); mem[0x8000 + i] = 0; }
+  for (int i = 0; i < 16; i++) mem[0x8000 + 12 * 512 + i] = 0xee;
+  if ((e = sdh_cmd(23, 12, SDH_R1, 0, 0, 0)) || (e = sdh_cmd(25, 400 * m, SDH_R1 | SDH_DATA, SDH_T_DMA | SDH_T_COUNT | SDH_T_MULTI, 12, (uint64_t)(mem + 0x4000))))
+    return sdh_fail("writing twelve blocks", e);
+  for (n = 0; ; n++) {
+    if ((e = sdh_cmd(13, rca << 16, SDH_R1, 0, 0, 0))) return sdh_fail("CMD13", e);
+    if ((sdh_r[0] >> 9 & 15) == 4) break;
+    if (n == 1000) return sdh_fail("the card's state after twelve blocks", sdh_r[0] >> 9 & 15);
+  }
+  if ((e = sdh_cmd(23, 12, SDH_R1, 0, 0, 0)) || (e = sdh_cmd(18, 400 * m, SDH_R1 | SDH_DATA, SDH_T_DMA | SDH_T_COUNT | SDH_T_READ | SDH_T_MULTI, 12, (uint64_t)(mem + 0x8000))))
+    return sdh_fail("reading twelve blocks", e);
+  for (int i = 0; i < 12 * 512; i++) if (mem[0x8000 + i] != sd_pat(400 + i / 512, i % 512)) bad++;
+  for (int i = 0; i < 16; i++) if (mem[0x8000 + 12 * 512 + i] != 0xee) bad++;
+  if (bad) return sdh_fail("twelve blocks read back", bad);
   // a command that gets no answer (CMD0, with one asked for): the standard's time-out, and no more
   if ((e = sdh_cmd(0, 0, SDH_R1, 0, 0, 0)) != 1) return sdh_fail("a command without an answer", e);
+  // then, as Linux does after any error, the command and data sides reset: the bits stand until it is done
+  SDH8(SDH_SWRESET) = 6;
+  for (uint64_t t0 = MTIME; SDH8(SDH_SWRESET) & 6; ) if (MTIME - t0 > CLOCK_HZ) return sdh_fail("the reset after a time-out", SDH8(SDH_SWRESET));
   if (SDH32(SDH_PRESENT) & 3) return sdh_fail("the host idle after a time-out", 0);
-  puts_("  SDHCI: version 3.00, base clock "); putdec(base); puts_(" MHz; card brought up, CID as before, four blocks read, one written and read back by SDMA, interrupt, time-out: OK\n");
+  if ((e = sdh_cmd(0, 0, SDH_R0, 0, 0, 0))) return sdh_fail("CMD0 after the reset", e);
+  puts_("  SDHCI: version 3.00, base clock "); putdec(base); puts_(" MHz; card brought up, CID as before, SCR and status, 4 blocks read, 1 and 12 written and read back by SDMA, interrupt, time-out: OK\n");
   LSD(lsd_reset) = 0;                       // the host back to the board's own registers
   sd_ready = 0;
   return 1;

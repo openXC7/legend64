@@ -22,9 +22,11 @@
 //     SDMA buffer is not stopped at (Linux's driver never lays a transfer across one).
 //   * 3.3 V only, no high-speed or UHS modes, four data lines or one, blocks of up to 512 bytes.
 //   * the slot's detect switch does not work on this board: a card is always reported as present.
-// Not here yet: the buffer data port (data without DMA goes to sd_periph's buffer but cannot be read through
-// register 20), Auto CMD12, and the continuation of a read that sd_periph ended short (given as an end-bit
-// error meanwhile).
+//   * a read never ends short: sd_periph holds the card's clock while its buffer has no room (were it not to,
+//     the transfer would end with an end-bit error).
+// Not here: the buffer data port (register 20: data without DMA) and Auto CMD12 and CMD23. Linux's driver
+// uses none of them with a host that has SDMA and no ADMA2 (it sends CMD23 and CMD12 itself, and takes every
+// transfer through one buffer of its own for SDMA, the 8 and 64 byte ones too).
 `default_nettype none
 module sdhci_regs #(
     parameter [7:0] FAST_N   = 8'd3,     // sd_periph's divider for the fastest SD clock
@@ -101,9 +103,10 @@ module sdhci_regs #(
    wire        cmd_end  = status[8];
    wire        data_end = status[10];
    wire        stuck    = guard[24];
-   wire        swr_all  = wb(8'h2f) && wd(8'h2f)[0];
-   wire        swr_cmd  = wb(8'h2f) && wd(8'h2f)[1];
-   wire        swr_dat  = wb(8'h2f) && wd(8'h2f)[2];
+   wire [7:0]  w2e = wd(8'h2e), w2f = wd(8'h2f);        // (a function's result cannot be indexed in every tool)
+   wire        swr_all  = wb(8'h2f) && w2f[0];
+   wire        swr_cmd  = wb(8'h2f) && w2f[1];
+   wire        swr_dat  = wb(8'h2f) && w2f[2];
 
    // interrupt status bits to set this cycle
    reg [15:0]  set_norm, set_err;
@@ -217,7 +220,7 @@ module sdhci_regs #(
           if (wb(8'h29)) power    <= wd(8'h29);
           if (wb(8'h2a)) blockgap <= wd(8'h2a);
           if (wb(8'h2b)) wakeup   <= wd(8'h2b);
-          if (wb(8'h2e)) tmoctl   <= wd(8'h2e)[3:0];
+          if (wb(8'h2e)) tmoctl   <= w2e[3:0];
           // interrupt status: a 1 written clears; what the sequencer sets (where enabled) wins
           for (i = 0; i < 2; i = i + 1)
             begin
@@ -233,6 +236,7 @@ module sdhci_regs #(
    assign irq = |(st_norm[14:0] & sig_norm[14:0]) || |(st_err & sig_err);
 
    // ---- present state
+   wire        cleaning = st == S_CLEAN || st == S_CLEAN2;
    wire        busy_any = st != S_IDLE;
    wire [31:0] present = {7'd0, cmd_level, dat_level, 1'b1 /* write enabled */, 3'b111 /* a card, stable */, 6'd0,
                           busy_any && has_data && is_read, busy_any && has_data && !is_read, 5'd0,
@@ -246,7 +250,7 @@ module sdhci_regs #(
        5'h02: rdata = response[63:0];
        5'h03: rdata = response[127:64];
        5'h04: rdata = {present, 32'd0};
-       5'h05: rdata = {8'd0 /* software reset: done at once */, 4'd0, tmoctl, clkctl[15:2], clkctl[0], clkctl[0], wakeup, blockgap, power, hostctl};
+       5'h05: rdata = {5'd0, cleaning, cleaning, 1'b0 /* software reset: until the engines are through theirs */, 4'd0, tmoctl, clkctl[15:2], clkctl[0], clkctl[0], wakeup, blockgap, power, hostctl};
        5'h06: rdata = {en_err, en_norm, st_err, norm_rd};
        5'h07: rdata = {hostctl2, 16'd0, sig_err, sig_norm};
        5'h08: rdata = {32'd0, CAPS};

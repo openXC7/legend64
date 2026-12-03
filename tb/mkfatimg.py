@@ -4,7 +4,9 @@
 made by mkfs.vfat, and in it LEGEND64/{FW_JUMP.BIN, IMAGE, LEGEND64.DTB} put there by this script -- with long
 name entries before the short ones, a deleted entry, the kernel's clusters in three separate runs and the
 directory itself more than a cluster long, so that the reader's chains are followed.
-  mkfatimg.py <out.img> <fw_jump.bin> <dtb> [--fat32]     prints the checksums the payload should report"""
+  mkfatimg.py <out.img> <fw_jump.bin> <dtb> [--fat32]     prints the checksums the payload should report
+  ... [--kernel=<Image>] [--init=<program>]    a real kernel in place of the made-up one, and a program as
+                                               SBIN/INIT beside an empty DEV: a root for Linux (tb_sd +sdlinux)"""
 import struct, subprocess, sys, os, tempfile
 out, fw, dtb = sys.argv[1:4]
 fat32 = '--fat32' in sys.argv
@@ -44,9 +46,13 @@ def lfn(text):                                   # one long-name entry (not a va
 def store(blob, gap=0):
     cs = alloc(max(1, (len(blob) + spc * 512 - 1) // (spc * 512)), gap); put(cs, blob); return cs[0]
 fwb = open(fw, 'rb').read(); dtbb = open(dtb, 'rb').read()
-klen = 150001
-k = bytearray((i * 37 + (i >> 9) * 11 + 5) & 255 for i in range(klen))
-struct.pack_into('<Q', k, 0x10, klen); struct.pack_into('<I', k, 0x38, 0x05435352)
+opt = dict(a[2:].split('=', 1) for a in sys.argv[4:] if '=' in a)
+if 'kernel' in opt:
+    k = bytearray(open(opt['kernel'], 'rb').read()); klen = len(k)
+else:
+    klen = 150001
+    k = bytearray((i * 37 + (i >> 9) * 11 + 5) & 255 for i in range(klen))
+    struct.pack_into('<Q', k, 0x10, klen); struct.pack_into('<I', k, 0x38, 0x05435352)
 ents = b''
 for i in range(spc * 16 + 3): ents += short('FILL%04d   ' % i, 0x20, 0, 0)       # pushes the wanted entries past the first cluster
 ents += bytes([0xe5]) + short('IMAGE      ', 0x20, 0, 0)[1:]                      # a deleted one of the same name
@@ -56,6 +62,11 @@ ents += lfn('legend64.dtb') + short('LEGEND64DTB', 0x20, store(dtbb, gap=1), len
 dircl = alloc((len(ents) + 64 + spc * 512 - 1) // (spc * 512), gap=1)
 put(dircl, short('.          ', 0x10, dircl[0], 0) + short('..         ', 0x10, 0, 0) + ents)
 rootents = lfn('legend64') + short('LEGEND64   ', 0x10, dircl[0], 0)
+if 'init' in opt:
+    blob = open(opt['init'], 'rb').read()
+    sb = alloc(1); put(sb, short('.          ', 0x10, sb[0], 0) + short('..         ', 0x10, 0, 0) + short('INIT       ', 0x20, store(blob), len(blob)))
+    dv = alloc(1); put(dv, short('.          ', 0x10, dv[0], 0) + short('..         ', 0x10, 0, 0))
+    rootents += short('SBIN       ', 0x10, sb[0], 0) + short('DEV        ', 0x10, dv[0], 0)
 ro = (data * 512) if fat32 else rootsec * 512     # FAT32: cluster 2
 while p[ro] not in (0, 0xe5): ro += 32            # after the volume label
 p[ro:ro + len(rootents)] = rootents

@@ -12,7 +12,7 @@ LEGEND64_TOOLS ?= $(HOME)/riscv
 LITEDRAM ?= $(LEGEND64_TOOLS)/fpga/litedram/build75
 PERIOD   ?= 13.333
 CLK_HZ   ?= 75000000
-BUILD_ID ?= 00003019
+BUILD_ID ?= 00003020
 DUAL     ?= 1
 # the vector extension in the core (legend64's rtl/legend64_vec.sv)
 RVV      ?= 1

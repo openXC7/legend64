@@ -22,6 +22,7 @@ which is the SD section of `periph_soc.sv` on legend64's register port; and its 
 | `script/build.tcl`, `Makefile` | Vivado 2020.2: `make bitstream` |
 | `sw/lowrisc_sd.h` | the boot monitor's driver: its `c` reports the slot and reads the card |
 | `src/sdhci_regs.sv`, `sw/lowrisc_sdhci.h` | the SD Host Controller standard's registers in front of the host, and their test (simulation) |
+| `linux/sdhci-lowrisc.c` | Linux 6.18: the glue for `sdhci` on those registers |
 | `sw/lowrisc_hid.h` | the boot monitor's output on the display |
 | `tb/` | simulation with a card model: `make sim`; the display on its own: `make sim-video` |
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
@@ -97,20 +98,45 @@ found (answer yes: the kernel has what it needs built in) and that it installs n
 copy `fw_jump.bin`, `Image` and `legend64.dtb` (its command line with `root=` for the installed root
 partition) into `legend64/` on the FAT partition. Debian's own kernel in `/boot` is not used.
 
-## The standard host controller's registers (in progress)
+## The standard host controller's registers
 
 `src/sdhci_regs.sv` puts the SD Host Controller standard's register set (version 3.00) in front of the same
 host, at byte 0x100 of its range (`0x4000_8100`), for a standard driver such as Linux's `sdhci`. It holds the
 standard's registers and sends each command the way this board's own drivers do through the registers above,
 whose place its outputs take while it is in use (any write to it gives it the host; a write to register 6
-gives the host back). The engines are untouched. It says of itself: base clock 9 MHz (the system clock / 8,
-the fastest this host's way of taking the card's lines allows; the standard's divider divides that), SDMA,
-3.3 V, a card always present (the slot's switch does not work on this board).
+gives the host back, so the boot monitor and `lowrisc_sd.c` work as before on the same bitstream). The engines
+are untouched. It says of itself: base clock 9 MHz (the system clock / 8, the fastest this host's way of
+taking the card's lines allows; the standard's divider divides that), SDMA, 3.3 V, a card always present (the
+slot's switch does not work on this board).
 
-So far, in the simulation only (`make sim`: the monitor's `C` goes on to `sw/lowrisc_sdhci.h`): reset, clock,
-the card brought up from CMD0, its CID as the board's registers read it, four blocks read and one written and
-read back by SDMA, the interrupt, a command without an answer timed out. To come: the buffer data port (data
-without DMA), Auto CMD12, the continuation of a read that the host ended short, a Linux glue driver, the board.
+What it has is what Linux's `sdhci` uses with such a host:
+
+* all data by SDMA through `sd_periph`'s mover, the short blocks too (the SCR's 8 bytes, the 64 of the SD
+  status and the switch status): Linux takes every transfer through one buffer of its own when a host has
+  SDMA and no ADMA2;
+* a read never ends short: while the standard's registers have the host, the card's clock is held when the
+  ring has room only for the block now arriving, as the standard has a host do (the board's own registers
+  still end the read there and say how far it got);
+* the reset bits read as set until the engines are through their own reset.
+
+It has no buffer data port (data without DMA), no Auto CMD12 or CMD23 and no ADMA2; Linux sends CMD23 and
+CMD12 itself. `linux/sdhci-lowrisc.c` is the glue (`"lowrisc,sdhci"`; it refuses the slot if DMA cannot be
+had, there being no other way for data), and legend64's `SD=lowrisc-sdhci linux/build-dtb.sh` gives the node
+in place of `lowrisc-mmc`'s.
+
+Tried in the simulation only, not yet on the board:
+
+* `make sim`, the monitor's `C` (`sw/lowrisc_sdhci.h`): reset, clock, the card brought up from CMD0, its CID
+  as the board's registers read it, SCR and SD status, 4 blocks read, 1 and 12 written and read back (the 12
+  with CMD23), the interrupt, a command without an answer timed out and the reset after it. With
+  `+sdslowstd=400` the memory port is slow enough for the clock to be held in the 12-block read.
+* `sd_tb +sdlinux +sdimg=<image>` with an image from `tb/mkfatimg.py ... --kernel=<Image> --init=<program>`:
+  the monitor starts Linux 6.18 from the card model, `sdhci` finds the card ("new SDHC card", `mmcblk0: p1`),
+  the FAT partition is mounted as root and `tb/sdlinux_init.c` as `/sbin/init` reads a megabyte of the
+  kernel's file (the checksum is the file's), writes 256 KiB, and reads it back from the card: right, and on
+  the card's image afterwards. 18848 blocks read and 518 written, no CRC error; 237 million cycles, 18 minutes.
+
+Bitstream 00003020 has it (75 MHz, worst slack +0.236 ns, hold +0.048 ns; `sdhci_regs` is 813 LUTs).
 
 ## The text display on HDMI
 

@@ -172,11 +172,16 @@ module tb #(
   // ---------------------------------------------------------------- console
   int    prompts = 0;
   string payload_line = "";           // +sdboot: what the program started from the card says
+  bit    linux_end = 0;               // +sdlinux: Linux's init has said its last, or the kernel has given up
+  function automatic bit has(input string s, input string w);
+    for (int i = 0; i + w.len() <= s.len(); i++) if (s.substr(i, i + w.len() - 1) == w) return 1;
+    return 0;
+  endfunction
   string line = "";
   always @(posedge clk) if (dut.u_uart.wr_thr) $write("%c", dut.u_uart.wdata);
   always @(posedge clk) if (dut.u_uart.wr_thr && dut.u_uart.wdata != 8'h0d) begin
     automatic logic [7:0] ch = dut.u_uart.wdata;
-    if (ch == 8'h0a) line = ""; else line = {line, string'(ch)};
+    if (ch == 8'h0a) begin if (has(line, "sdhci-init: done") || has(line, "Kernel panic")) linux_end = 1; line = ""; end else line = {line, string'(ch)};
     if (line == "  SD host registers and buffer: OK, interrupt OK, a card is in the slot") sd_rep_ok = 1;
     if (line == $sformatf("  SD block 0: checksum %08x, signature 55aa", sd_sum0())) sd_sum_seen = 1;
     if (line == "  SD write test: OK") sd_wr_ok = 1;
@@ -198,6 +203,16 @@ module tb #(
     repeat (20) @(posedge clk);
     rst <= 0;
     wait (prompts == 1);
+    if ($test$plusargs("sdlinux")) begin        // +sdlinux: 's' with Linux on the card (mkfatimg.py --kernel= --init=): run until its init is done
+      #(20 * BIT) send("s");
+      wait (linux_end);
+      #(4000 * BIT);
+      $display("");
+      $display("@@ sdlinux: card: %0d commands, %0d with a bad CRC, %0d unknown, %0d out of range, %0d data blocks with a bad CRC, %0d blocks read, %0d written, %0d CMD12, %0d CMD23; lines driven by both for %0d clocks; cycles=%0d",
+               sd.n_cmd, sd.n_cmd_crc, sd.n_unknown, sd.n_range, sd.n_dat_crc, sd.n_rd_blocks, sd.n_wr_blocks, sd.n_stop, sd.n_cmd23, sd_both, cycles);
+      if ($value$plusargs("sdout=%s", sdfile)) sd.save(sdfile);
+      $finish;
+    end
     if ($test$plusargs("sdboot")) begin         // +sdboot: 's' -- the system on the card (+sdimg=<an image from tb/mkfatimg.py>) is started
       #(20 * BIT) send("s");
       wait (payload_line.len() > 60);
@@ -222,12 +237,14 @@ module tb #(
     for (int i = 0; i < 512; i++) if (sd.mem[100 * 512 + i] !== sd_pat(100, i)) e_mem++;
     for (int b = 200; b < 204; b++) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_pat(b, i)) e_mem++;
     for (int i = 0; i < 512; i++) if (sd.mem[300 * 512 + i] !== sd_pat(300, i)) e_mem++;       // (the standard registers' own block)
+    for (int b = 400; b < 412; b++) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_pat(b, i)) e_mem++;
+    for (int b = 399; b < 413; b += 13) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_fill(b, i)) e_mem++;
     for (int b = 299; b < 302; b += 2) for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_fill(b, i)) e_mem++;
     for (int b = 99; b < 205; b += (b == 99 ? 2 : b == 101 ? 98 : b == 199 ? 5 : 1))     // the neighbours: 99, 101, 199, 204
       for (int i = 0; i < 512; i++) if (sd.mem[b * 512 + i] !== sd_fill(b, i)) e_mem++;
     $display("\n@@ sdtest: %s (report %s, write test %s, standard registers %s, %0d bytes of the card differ from what was written; card: %0d commands, %0d with a bad CRC, %0d unknown, %0d out of range, %0d data blocks with a bad CRC, %0d blocks read, %0d written, %0d CMD12; lines driven by both for %0d clocks; cache coherence checked by the monitor)",
              (sd_rep_ok && sd_wr_ok && sdhci_ok && sd_sum_seen && e_mem == 0 && sd.n_cmd_crc == 0 && sd.n_unknown == 0 && sd.n_range == 0 && sd.n_dat_crc == 0
-              && sd.n_wr_blocks == 6 && sd_both == 0) ? "PASS" : "FAIL",
+              && sd.n_wr_blocks == 18 && sd_both == 0) ? "PASS" : "FAIL",
              sd_rep_ok ? "OK" : "FAILED", sd_wr_ok ? "OK" : "FAILED", sdhci_ok ? "OK" : "FAILED", e_mem, sd.n_cmd, sd.n_cmd_crc, sd.n_unknown, sd.n_range, sd.n_dat_crc,
              sd.n_rd_blocks, sd.n_wr_blocks, sd.n_stop, sd_both);
     #(20 * BIT) send("v");                // the graphics: the monitor's own test of the frame buffer, and its picture

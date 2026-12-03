@@ -164,7 +164,8 @@ module sd_periph (
    // ---- the SD clock: the divided clock, running only while it is switched on (register 6, bit 2)
    // (it is never stopped while it is on)
    wire        sd_rise, sd_fall, sd_pad, blk_go;
-   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .SD_PAD(sd_pad), .RISE(sd_rise), .FALL(sd_fall));
+   wire        sd_hold;                     // (DMA, below) the clock waits for the memory: the standard's registers only
+   sd_periph_clk sd_clk_div (.CLK(clk), .DIVIDER(sd_div_reg), .RST(rst || !sd_clk_rst), .HOLD(sd_hold), .SD_PAD(sd_pad), .RISE(sd_rise), .FALL(sd_fall));
 
    // ---- the registers in the SD clock's domain (the software writes them, then starts)
    reg [2:0]   sd_data_start, sd_cmd_setting;
@@ -304,10 +305,15 @@ module sd_periph (
    // So blk_go, below, is the only thing the memory's pace touches, and only between blocks: a block once
    // begun is sent or received at the SD clock's own pace, and the SD clock is never stopped. (Before, each
    // 32-bit word was an access of the port with the clock held meanwhile, anywhere in a block.)
+   // A block of fewer than 512 bytes (what a card says of itself: 8 or 64 bytes, one block) goes the same way,
+   // from the head of the buffer: its last 32-bit word and its last doubleword are these.
+   wire [11:0] blksz_m1 = sd_blksize_reg - 12'd1;
+   wire [6:0]  last_w   = blksz_m1[8:2];
+   wire [5:0]  last_dw  = blksz_m1[8:3];
    reg         rxb_tgl;                     // a block has been received: its last word is in the buffer
    always @(posedge clk or posedge rst)
      if (rst) rxb_tgl <= 1'b0;
-     else if (sd_fall && rx_wr_en && dma && sd_xfr_addr[6:0] == 7'h7f) rxb_tgl <= ~rxb_tgl;
+     else if (sd_fall && rx_wr_en && dma && sd_xfr_addr[6:0] == last_w) rxb_tgl <= ~rxb_tgl;
    localparam  MV_IDLE = 3'd0, MV_FRD = 3'd1, MV_FWAIT = 3'd2, MV_FWR = 3'd3, MV_DRD = 3'd4, MV_DWR = 3'd5;
    reg  [2:0]  mv;
    reg  [15:0] fb, hb, rb, db;              // blocks: fetched, begun by the controller; received, carried to memory
@@ -316,9 +322,15 @@ module sd_periph (
    // (simulation only, +sdslow=N: the mover rests N cycles after each doubleword, as a memory port that is
    // busy elsewhere would make it; with N large the controller has to wait for blocks and end reads short)
    reg  [15:0] mv_slow;
-   reg  [15:0] mv_slow_set = 0;
+   reg  [15:0] mv_slow_leg = 0, mv_slow_std = 0;      // (+sdslowstd=N: while the standard's registers have the host)
 `ifndef SYNTHESIS
-   initial begin : slow_arg integer n; if ($value$plusargs("sdslow=%d", n)) mv_slow_set = n[15:0]; end
+   initial begin : slow_arg integer n; if ($value$plusargs("sdslow=%d", n)) mv_slow_leg = n[15:0]; if ($value$plusargs("sdslowstd=%d", n)) mv_slow_std = n[15:0]; end
+`endif
+   wire [15:0] mv_slow_set = std ? mv_slow_std : mv_slow_leg;
+`ifndef SYNTHESIS
+   integer     n_hold = 0;                  // cycles the card's clock was held
+   always @(posedge clk) if (sd_hold) n_hold <= n_hold + 1;
+   final if (n_hold != 0) $display("@@ sd_periph: the card's clock was held for %0d cycles", n_hold);
 `endif
    wire        dma_wr   = sd_data_start_reg[0];                    // memory to card
    wire        dma_rd   = sd_data_start_reg[1];
@@ -336,7 +348,12 @@ module sd_periph (
    assign x_we    = mv == MV_DWR;
    assign x_addr  = {mv_dwadr, 3'b000};
    assign x_wdata = doutb;
-   assign x_be    = 8'hFF;
+   assign x_be    = (dw == last_dw && !blksz_m1[2]) ? 8'h0F : 8'hFF;      // (a block that ends with half a doubleword)
+   // The standard's registers have no way to say that a read ended short, and a standard host holds the
+   // card's clock when it has no room: so does this one then, as soon as only the block now arriving has
+   // room in the ring, until the mover has made more. The engines see no SD clock meanwhile and nothing
+   // else; the card waits. (With the board's own registers the clock is never held, as before.)
+   assign sd_hold = std && dma_run && dma_rd && behind >= 16'd7;
    always @(posedge clk)
      if (rst || !dma_run)
        begin
@@ -356,9 +373,9 @@ module sd_periph (
               else if (drain_go) begin mv_en <= 1'b1; mv_addr <= {db[2:0], dw}; mv <= MV_DRD; end
             MV_FRD:   if (x_gnt) mv <= MV_FWAIT;
             MV_FWAIT: if (x_rvalid) begin mv_q <= x_rdata; mv_en <= 1'b1; mv_we <= 1'b1; mv_addr <= {fb[2:0], dw}; mv <= MV_FWR; end
-            MV_FWR:   begin dw <= dw + 6'd1; if (&dw) fb <= fb + 16'd1; mv <= MV_IDLE; mv_slow <= mv_slow_set; end
+            MV_FWR:   begin dw <= dw + 6'd1; if (dw == last_dw) begin dw <= 0; fb <= fb + 16'd1; end mv <= MV_IDLE; mv_slow <= mv_slow_set; end
             MV_DRD:   mv <= MV_DWR;         // (the buffer is read at this edge: its output stands from the next cycle)
-            MV_DWR:   if (x_gnt) begin dw <= dw + 6'd1; if (&dw) db <= db + 16'd1; mv <= MV_IDLE; mv_slow <= mv_slow_set; end
+            MV_DWR:   if (x_gnt) begin dw <= dw + 6'd1; if (dw == last_dw) begin dw <= 0; db <= db + 16'd1; end mv <= MV_IDLE; mv_slow <= mv_slow_set; end
             default:  mv <= MV_IDLE;
           endcase
        end
@@ -437,21 +454,24 @@ endmodule
 // its tree an unknown way behind the system clock's. Here the host's logic is all on CLK and is told when the
 // SD clock rises and falls (RISE, FALL: it does so at the end of this cycle); the only thing that toggles at
 // the SD clock's rate is the flip-flop that drives the pad (inverted, as the pad was: the card's clock falls
-// where the host's rises). Once out of reset it runs without a break: nothing can hold it.
+// where the host's rises). Once out of reset it runs without a break unless HOLD stops it, whole cycles of
+// CLK at a time, so that neither half of an SD clock is ever shorter than it should be.
 module sd_periph_clk (
     input  wire       CLK,
     input  wire [7:0] DIVIDER,
     input  wire       RST,
+    input  wire       HOLD,       // the clock waits where it is: no RISE, no FALL, the pad as it stands
     output reg        SD_PAD,
     output wire       RISE,
     output wire       FALL
 );
    reg [7:0] ClockDiv;
    reg       SD_CLK_O;           // the host's SD clock phase
-   assign RISE = !RST && ClockDiv == DIVIDER && !SD_CLK_O;
-   assign FALL = !RST && ClockDiv == DIVIDER && SD_CLK_O;
+   assign RISE = !RST && !HOLD && ClockDiv == DIVIDER && !SD_CLK_O;
+   assign FALL = !RST && !HOLD && ClockDiv == DIVIDER && SD_CLK_O;
    always @(posedge CLK or posedge RST)
      if (RST) begin ClockDiv <= 8'b0000_0000; SD_CLK_O <= 0; SD_PAD <= 1; end
+     else if (HOLD) ;
      else if (ClockDiv == DIVIDER) begin ClockDiv <= 0; SD_CLK_O <= ~SD_CLK_O; SD_PAD <= SD_CLK_O; end
      else ClockDiv <= ClockDiv + 8'h1;
 endmodule
