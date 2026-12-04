@@ -1,4 +1,4 @@
-// vplasma: a moving plasma on /dev/fb0 (the lowRISC frame buffer: 1024 x 768, a byte a pixel), each line made
+// vplasma: a moving plasma on /dev/fb0 (the lowRISC frame buffer: 1920 x 1080, a byte a pixel), each line made
 // as  pixel = wave1[x + a] + wave2[x + b] + c  on bytes: by a plain C loop, then by the vector extension
 // (vle8, vadd.vv, vadd.vx, vse8: at LMUL 8 with 128-bit registers, 128 pixels an instruction), five seconds
 // each in turn, with the frame rate of each written on the screen. Usage: vplasma [seconds, default 60]
@@ -37,7 +37,7 @@ __asm__(".option push\n.option arch, +v\n.globl v_line\nv_line:\n"
 
 static uint8_t *fb; static int W, H, LL;
 #define TOP 48                                      // the caption's band
-static uint8_t w1[1024 + 256], w2[1024 + 512], wob[256], vt[768];
+static uint8_t w1[1920 + 256], w2[1920 + 512], wob[256], vt[768];
 static void frame(uint8_t *to, int t, int vec) {
   for (int y = TOP; y < H; y++) {
     const uint8_t *a = w1 + wob[(y + 3 * t) & 255], *b = w2 + ((y / 2 + 5 * t + wob[(2 * y - t) & 255]) & 511);
@@ -76,16 +76,16 @@ static int main_(int argc, char **argv) {
   struct fb_var_screeninfo v; struct fb_fix_screeninfo f;
   if (sc(29, fd, FBIOGET_VSCREENINFO, (long)&v, 0, 0, 0) || sc(29, fd, FBIOGET_FSCREENINFO, (long)&f, 0, 0, 0)) { out("ioctl failed\n"); return 1; }
   W = v.xres; H = v.yres; LL = f.line_length;
-  if (v.bits_per_pixel != 8 || W > 1024 || H > 768) { out("a frame buffer of 8 bits a pixel, 1024 x 768 at most, wanted\n"); return 1; }
+  if (v.bits_per_pixel != 8 || W > 1920 || H > 1080 || LL > 1920) { out("a frame buffer of 8 bits a pixel, 1920 x 1080 at most, wanted\n"); return 1; }
   long m = sc(222, 0, f.smem_len, 3, 1, fd, 0);
   if (m < 0 && m > -4096) { out("mmap failed\n"); return 1; }
   fb = (uint8_t *)m;
-  for (int i = 0; i < 1024 + 256; i++) w1[i] = 64 + 63 * sine(i / 256.0);
-  for (int i = 0; i < 1024 + 512; i++) w2[i] = 64 + 63 * sine(i / 512.0);
+  for (int i = 0; i < 1920 + 256; i++) w1[i] = 64 + 63 * sine(i / 256.0);
+  for (int i = 0; i < 1920 + 512; i++) w2[i] = 64 + 63 * sine(i / 512.0);
   for (int i = 0; i < 256; i++) wob[i] = 128 + 127 * sine(i / 256.0);
   for (int i = 0; i < 768; i++) vt[i] = 64 + 63 * sine(i / 384.0);
   // the two give the same picture? (into memory, three frames)
-  static uint8_t ps[768 * 1024], pv[768 * 1024]; long bad = 0;
+  static uint8_t ps[1080 * 1920], pv[1080 * 1920]; long bad = 0;
   for (int t = 0; t < 3; t++) { frame(ps, t * 37, 0); frame(pv, t * 37, 1); for (long i = (long)TOP * LL; i < (long)H * LL; i++) bad += ps[i] != pv[i]; }
   out("scalar and vector pictures: "); outn(bad); out(" pixels differ\n");
   // colours: a wheel, so that the bytes' wrap-around does not show; the console's are put back at the end

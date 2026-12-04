@@ -29,6 +29,10 @@ module tb #(
   logic clk = 0, mac_clk = 0, rst = 1;
   always #10 clk = ~clk;        // 50 MHz
   always #4 mac_clk = ~mac_clk; // 125 MHz
+  // the display's pixel clock, 148.5 MHz, and its reset
+  logic pclk = 0, prst = 1;
+  always #3.367 pclk = ~pclk;
+  always @(posedge pclk) prst <= rst;
   // the SD side's clock: 8/3 of the system clock, as the board's 200 MHz is of 75, a little off so that the
   // two slide past each other (+sdsame: the system clock itself)
   logic clk_sd_free = 0;
@@ -45,10 +49,19 @@ module tb #(
 
   // ---------------------------------------------------------------- the system, as in legend64_vc707.sv
   wire         soc_dcsr_req, dcsr_we;
-  wire [18:0]  dcsr_addr_w;                     // 2 MiB of register port: the first 64 KiB as before,
-  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second megabyte
-  wire         dcsr_low  = dcsr_addr_w[18:14] == 5'd0;
-  wire         fb_sel    = dcsr_addr_w[18];
+  wire [21:0]  dcsr_addr_w;                     // 16 MiB of register port: the first 64 KiB as before,
+  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second half (0x4080_0000)
+  wire         dcsr_low  = dcsr_addr_w[21:14] == 8'd0;
+  wire         fb_sel    = dcsr_addr_w[21];
+  // (the frame buffer's memory: a model of the controller's native port, which the display has to itself here --
+  // the processor's memory in this test bench is not behind that port)
+  wire         v_cmd_valid, v_cmd_we, v_cmd_ready, v_wd_valid, v_wd_ready, v_rd_valid;
+  wire [23:0]  v_cmd_addr;
+  wire [511:0] v_wd_data, v_rd_data;
+  wire [63:0]  v_wd_we;
+  ddr_native_model fbmem (
+      .clk, .rst, .cmd_valid(v_cmd_valid), .cmd_we(v_cmd_we), .cmd_addr(v_cmd_addr), .cmd_ready(v_cmd_ready),
+      .wd_valid(v_wd_valid), .wd_data(v_wd_data), .wd_we(v_wd_we), .wd_ready(v_wd_ready), .rd_valid(v_rd_valid), .rd_data(v_rd_data));
   wire [31:0]  dcsr_wdata;
   wire [7:0]   dcsr_be;
   wire [63:0]  dcsr_wdata64, sd_q, sd_x_wdata, sd_x_rdata;
@@ -63,10 +76,13 @@ module tb #(
   wire         vid_ack;
   wire         wide_sel = sd_sel || vid_sel;
   wire [63:0]  wide_q   = vid_sel ? vid_q : sd_q;
-  video_periph #(.CLK_HZ(50_000_000)) u_video (
-      .clk, .rst, .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
-      .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[17:1]),
+  video_periph #(.PIX_HZ(148_500_000)) u_video (
+      .clk, .rst, .pclk(pclk), .prst(prst), .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
+      .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[20:1]),
       .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vid_ack), .rdata(vid_q),
+      .m_cmd_valid(v_cmd_valid), .m_cmd_we(v_cmd_we), .m_cmd_addr(v_cmd_addr), .m_cmd_ready(v_cmd_ready),
+      .m_wd_valid(v_wd_valid), .m_wd_data(v_wd_data), .m_wd_we(v_wd_we), .m_wd_ready(v_wd_ready),
+      .m_rd_valid(v_rd_valid), .m_rd_data(v_rd_data),
       .hdmi_d(), .hdmi_de(), .hdmi_hsync(), .hdmi_vsync(), .hdmi_clk(), .scl_t(), .sda_t(), .sda_i(1'b1));
   // the screen's text: the rows that are not empty are printed at the end (+screen), and the monitor's prompt
   // must be on it
@@ -78,7 +94,7 @@ module tb #(
   endfunction
   function automatic bit screen_ok(input bit show);
     bit ok = 0; string t;
-    for (int r = 0; r < 32; r++) begin
+    for (int r = 0; r < 45; r++) begin
       t = screen_row(r);
       if (show && t.len() != 0) $display("@@ screen %2d: %s", r, t);
       if (t == ">") ok = 1;                    // (the monitor's prompt)
@@ -105,7 +121,7 @@ module tb #(
       .sd_clk_o(s_clk_o), .sd_clk_oe(s_clk_oe), .sd_cmd_o(s_cmd_o), .sd_cmd_oe(s_cmd_oe), .sd_cmd_i(s_cmd),
       .sd_dat_o(s_dat_o), .sd_dat_oe(s_dat_oe), .sd_dat_i(s_dat), .sd_detect(s_cd_n));
 
-  legend64_soc #(.DCSR_AW(21), .CLK_HZ(50_000_000), .BAUD(3_000_000), .BUILD_ID(32'h51a0_0005),
+  legend64_soc #(.DCSR_AW(24), .CLK_HZ(50_000_000), .BAUD(3_000_000), .BUILD_ID(32'h51a0_0005),
                 .DUAL_ISSUE(DUAL_ISSUE), .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .BOOT_HEX(`BOOT_HEX)) dut (
       .clk, .rst, .ddr_ready(1'b1), .ddr_soft(1'b0), .clk_meas_hz(32'd0),
       .dcsr_req(soc_dcsr_req), .dcsr_we, .dcsr_addr(dcsr_addr_w), .dcsr_wdata,
@@ -258,13 +274,15 @@ module tb #(
     wait (prompts == 4);
     begin
       bit fb_ok = 0; int e_fb = 0;
-      for (int r = 0; r < 32; r++) if (screen_row(r) == "  frame buffer: OK") fb_ok = 1;
-      for (int y = 0; y < 768; y += 13) for (int x = 0; x < 1024; x += 5) begin
-        logic [7:0] want, got;
-        want = (y == 0 || y == 767 || x == 0 || x == 1023) ? 8'hff : 8'(x >> 2);
-        got  = u_video.the_fstore.g_fb.the_fb.shadow[y * 128 + x / 8][8 * (x % 8) +: 8];
+      for (int r = 0; r < 45; r++) if (screen_row(r) == "  frame buffer: OK") fb_ok = 1;
+      repeat (40000) @(posedge clk);       // (what was drawn last is in the memory within half a millisecond)
+      for (int y = 0; y < 1080; y += 13) for (int x = 0; x < 1920; x += 5) begin
+        logic [23:0] want, got;
+        want = (y == 0 || y == 1079 || x == 0 || x == 1919) ? 24'hffffff : {8'(x >> 3), 8'(y >> 3), 8'((x + y) >> 4)};
+        got  = fbmem.top[(y * 1920 + x) / 16][32 * ((y * 1920 + x) % 16) +: 24];
         if (got !== want) e_fb++;
       end
+      if (fbmem.errors != 0) e_fb += fbmem.errors;
       $display("@@ graphics: %s (the monitor's test %s, %0d pixels of its picture wrong)", (fb_ok && e_fb == 0) ? "OK" : "FAILED", fb_ok ? "OK" : "FAILED", e_fb);
     end
     $display("@@ screen: %s", screen_ok($test$plusargs("screen")) ? "OK (the monitor's prompt is on it)" : "FAILED");

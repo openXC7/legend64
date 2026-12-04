@@ -146,16 +146,28 @@ module chip_top #(
   // port's address is steady from before its request until after the answer, and a new request waits for
   // every acknowledge to have gone.
   wire         soc_dcsr_req, dcsr_we, dcsr_ack;
-  wire [18:0]  dcsr_addr_w;                     // 2 MiB of register port: the first 64 KiB as before,
-  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second megabyte
-  wire         dcsr_low  = dcsr_addr_w[18:14] == 5'd0;
-  wire         fb_sel    = VIDEO && dcsr_addr_w[18];
+  wire [21:0]  dcsr_addr_w;                     // 16 MiB of register port: the first 64 KiB as before,
+  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second half (0x4080_0000, 8 MiB)
+  wire         dcsr_low  = dcsr_addr_w[21:14] == 8'd0;
+  wire         fb_sel    = VIDEO && dcsr_addr_w[21];
+  // the display's turns at the memory controller's native port (the frame buffer is in the main memory)
+  wire         v_cmd_valid, v_cmd_we, v_cmd_ready, v_wd_valid, v_wd_ready, v_rd_valid;
+  wire [23:0]  v_cmd_addr;
+  wire [511:0] v_wd_data, v_rd_data;
+  wire [63:0]  v_wd_we;
+  wire [7:0]   v_cfg;
   wire [31:0]  dcsr_wdata, dcsr_rdata;
   // (the display has the 16 KiB the memory controller's registers leave free, and for its registers and font the
   // last 8 KiB, where the SD host's buffer would only be seen again)
   wire         vid_sel  = fb_sel || (VIDEO && dcsr_low && (dcsr_addr[13:12] == 2'b01 || dcsr_addr[13:11] == 3'b111));
   wire         sd_sel   = SDCARD && dcsr_low && dcsr_addr[13] && !vid_sel;
-  wire         dcsr_req = soc_dcsr_req && !sd_sel && !vid_sel;
+  // The memory controller's registers are the first 64 KiB only. An access between them and the frame buffer
+  // (0x4001_0000 to 0x407f_ffff, where the frame buffers of earlier bitstreams were) is answered and does nothing:
+  // passed on, it would be an access of a controller register (the address's low bits), and a kernel that
+  // still clears the old frame buffer would be writing the DDR3 controller's set-up.
+  wire         dcsr_req  = soc_dcsr_req && dcsr_low && !sd_sel && !vid_sel;
+  wire         dcsr_none = soc_dcsr_req && !dcsr_low && !fb_sel;
+  reg          none_ack  = 1'b0;
 
   generate if (!LITEDRAM) begin : g_mig
     wire [27:0]  app_addr;
@@ -184,12 +196,27 @@ module chip_top #(
     assign clk_ref200 = 1'b0;
     assign dcsr_ack   = dcsr_req;     // no controller registers
     assign dcsr_rdata = 32'h0;
+    assign v_cmd_ready = 1'b1; assign v_wd_ready = 1'b1; assign v_rd_valid = 1'b0; assign v_rd_data = 512'h0;   // (no frame buffer)
   end else begin : g_ld
     wire         clk200, init_done;
     wire         cmd_valid, cmd_we, cmd_ready, wd_valid, wd_ready, rd_valid, rd_ready;
     wire [23:0]  cmd_addr;
     wire [511:0] wd_data, rd_data;
     wire [63:0]  wd_we;
+    // (the cache's adapter's side of ddr_share: the controller's port is between the two of them)
+    wire         a_cmd_valid, a_cmd_we, a_cmd_ready, a_wd_valid, a_wd_ready, a_rd_valid;
+    wire [23:0]  a_cmd_addr;
+    wire [511:0] a_wd_data;
+    wire [63:0]  a_wd_we;
+    assign rd_ready  = 1'b1;
+    assign v_rd_data = rd_data;
+    ddr_share u_share (
+        .clk(mem_clk), .rst(mem_rst), .cfg(v_cfg),
+        .a_cmd_valid, .a_cmd_we, .a_cmd_addr, .a_cmd_ready, .a_wd_valid, .a_wd_data, .a_wd_we, .a_wd_ready, .a_rd_valid,
+        .b_cmd_valid(v_cmd_valid && VIDEO), .b_cmd_we(v_cmd_we), .b_cmd_addr(v_cmd_addr), .b_cmd_ready(v_cmd_ready),
+        .b_wd_valid(v_wd_valid), .b_wd_data(v_wd_data), .b_wd_we(v_wd_we), .b_wd_ready(v_wd_ready), .b_rd_valid(v_rd_valid),
+        .m_cmd_valid(cmd_valid), .m_cmd_we(cmd_we), .m_cmd_addr(cmd_addr), .m_cmd_ready(cmd_ready),
+        .m_wd_valid(wd_valid), .m_wd_data(wd_data), .m_wd_we(wd_we), .m_wd_ready(wd_ready), .m_rd_valid(rd_valid));
     wire [29:0]  wb_adr;
     wire [31:0]  wb_dat_w, wb_dat_r;
     wire [3:0]   wb_sel;
@@ -219,9 +246,9 @@ module chip_top #(
         .req(mem_req), .we(mem_we), .line(mem_addr), .wdata(mem_wdata), .ack(mem_ack), .rdata(mem_rdata),
         .csr_req(dcsr_req), .csr_we(dcsr_we), .csr_addr(dcsr_addr), .csr_wdata(dcsr_wdata),
         .csr_ack(dcsr_ack), .csr_rdata(dcsr_rdata),
-        .cmd_addr, .cmd_valid, .cmd_we, .cmd_ready,
-        .wdata_data(wd_data), .wdata_we(wd_we), .wdata_valid(wd_valid), .wdata_ready(wd_ready),
-        .rdata_data(rd_data), .rdata_valid(rd_valid), .rdata_ready(rd_ready),
+        .cmd_addr(a_cmd_addr), .cmd_valid(a_cmd_valid), .cmd_we(a_cmd_we), .cmd_ready(a_cmd_ready),
+        .wdata_data(a_wd_data), .wdata_we(a_wd_we), .wdata_valid(a_wd_valid), .wdata_ready(a_wd_ready),
+        .rdata_data(rd_data), .rdata_valid(a_rd_valid), .rdata_ready(),
         .wb_adr, .wb_dat_w, .wb_sel, .wb_cyc, .wb_stb, .wb_we, .wb_ack, .wb_dat_r
     );
     assign calib_done = init_done;    // set by the monitor when levelling has passed
@@ -330,23 +357,53 @@ module chip_top #(
     assign sd_x_req = 1'b0; assign sd_x_we = 1'b0; assign sd_x_addr = 30'h0; assign sd_x_wdata = 64'h0; assign sd_x_be = 8'h0;
     assign sdio_clk = 1'b0;
   end endgenerate
-  // ---- the text display: lowRISC's fstore2 (video_periph.sv) with the system clock as its pixel clock, on the
-  // ADV7511. Its address is fstore2's: the text below, the registers and the font above.
+  always @(posedge clk_sys) none_ack <= dcsr_none;
+  // ---- the text display: lowRISC's fstore2 (video_periph.sv) on the ADV7511. Its address is fstore2's: the
+  // text below, the registers and the font above. Its pixel clock is its own: 148.5 MHz (1920 x 1080 at 60 Hz)
+  // from an MMCM on the board's 200 MHz clock (200 / 10 * 37.125 / 5), so the picture is the same whatever the
+  // system clock. (Without that clock on a buffer -- a build that is not SYNC_CLK -- the pixel clock is the
+  // system clock, and the display's registers want numbers for it.)
   wire [63:0]  vid_q;
   wire         vid_ack;
+  wire         pix_clk, pix_rst;
+  generate if (VIDEO && SYNC_CLK) begin : g_pix
+    wire pix_u, pix_fb, pix_locked;
+    MMCME2_BASE #(
+        .CLKIN1_PERIOD(5.000), .DIVCLK_DIVIDE(10), .CLKFBOUT_MULT_F(37.125), .CLKOUT0_DIVIDE_F(5.000)
+    ) u_mmcm_pix (
+        .CLKIN1(freq_ref), .CLKFBIN(pix_fb), .CLKFBOUT(pix_fb), .CLKFBOUTB(),
+        .CLKOUT0(pix_u), .CLKOUT0B(), .CLKOUT1(), .CLKOUT1B(), .CLKOUT2(), .CLKOUT2B(),
+        .CLKOUT3(), .CLKOUT3B(), .CLKOUT4(), .CLKOUT5(), .CLKOUT6(),
+        .LOCKED(pix_locked), .PWRDWN(1'b0), .RST(1'b0)
+    );
+    BUFG u_bufg_pix (.I(pix_u), .O(pix_clk));
+    wire pix_arst = !pix_locked || rst_sys;
+    (* ASYNC_REG = "TRUE" *) reg [3:0] pix_rst_sync = 4'hf;
+    always @(posedge pix_clk or posedge pix_arst)
+      if (pix_arst) pix_rst_sync <= 4'hf;
+      else          pix_rst_sync <= {pix_rst_sync[2:0], 1'b0};
+    assign pix_rst = pix_rst_sync[3];
+  end else begin : g_nopix
+    assign pix_clk = clk_sys;
+    assign pix_rst = rst_sys;
+  end endgenerate
   generate if (VIDEO) begin : g_video
     wire scl_t, sda_t, sda_i;
-    video_periph #(.CLK_HZ(CLK_HZ)) u_video (
-        .clk(clk_sys), .rst(rst_sys),
+    video_periph #(.PIX_HZ(SYNC_CLK ? 148_500_000 : CLK_HZ)) u_video (
+        .clk(clk_sys), .rst(rst_sys), .pclk(pix_clk), .prst(pix_rst),
         .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
-        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[17:1]),
+        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[20:1]),
         .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vid_ack), .rdata(vid_q),
+        .m_cmd_valid(v_cmd_valid), .m_cmd_we(v_cmd_we), .m_cmd_addr(v_cmd_addr), .m_cmd_ready(v_cmd_ready),
+        .m_wd_valid(v_wd_valid), .m_wd_data(v_wd_data), .m_wd_we(v_wd_we), .m_wd_ready(v_wd_ready),
+        .m_rd_valid(v_rd_valid), .m_rd_data(v_rd_data), .m_cfg(v_cfg),
         .hdmi_d(HDMI_D), .hdmi_de(HDMI_DE), .hdmi_hsync(HDMI_HSYNC), .hdmi_vsync(HDMI_VSYNC), .hdmi_clk(HDMI_CLK),
         .scl_t(scl_t), .sda_t(sda_t), .sda_i(sda_i));
     IOBUF u_iobuf_scl (.IO(IIC_SCL_MAIN), .I(1'b0), .T(scl_t), .O());
     IOBUF u_iobuf_sda (.IO(IIC_SDA_MAIN), .I(1'b0), .T(sda_t), .O(sda_i));
     assign IIC_MUX_RESET_B = 1'b1;
   end else begin : g_novideo
+    assign v_cmd_valid = 1'b0; assign v_cmd_we = 1'b0; assign v_cmd_addr = 24'h0; assign v_wd_valid = 1'b0; assign v_wd_data = 512'h0; assign v_wd_we = 64'h0; assign v_cfg = 8'h0;
     assign vid_ack = 1'b0; assign vid_q = 64'h0;
     assign HDMI_D = 36'h0; assign HDMI_CLK = 1'b0; assign HDMI_DE = 1'b0; assign HDMI_HSYNC = 1'b0; assign HDMI_VSYNC = 1'b0;
     assign IIC_SCL_MAIN = 1'bz; assign IIC_SDA_MAIN = 1'bz; assign IIC_MUX_RESET_B = 1'b1;
@@ -354,7 +411,7 @@ module chip_top #(
   assign HDMI_SPDIF = 1'b0;
   wire         wide_sel = sd_sel || vid_sel;
   wire [63:0]  wide_q   = vid_sel ? vid_q : sd_q;
-  legend64_soc #(.DCSR_AW(21), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
+  legend64_soc #(.DCSR_AW(24), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
                 .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .RVV(RVV)) u_soc (
@@ -362,7 +419,7 @@ module chip_top #(
       .clk_meas_hz,
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,
       .dcsr_req(soc_dcsr_req), .dcsr_we, .dcsr_addr(dcsr_addr_w), .dcsr_wdata,
-      .dcsr_ack(dcsr_ack || sd_ack || vid_ack), .dcsr_rdata(wide_sel ? wide_q[31:0] : dcsr_rdata),
+      .dcsr_ack(dcsr_ack || sd_ack || vid_ack || none_ack), .dcsr_rdata(wide_sel ? wide_q[31:0] : dcsr_none ? 32'h0 : dcsr_rdata),
       .dcsr_be, .dcsr_wdata64, .dcsr_wide(wide_sel), .dcsr_rdata_hi(wide_q[63:32]),
       .ext_irq(1'b0), .ext_irq2(sd_irq),
       .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),

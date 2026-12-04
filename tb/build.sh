@@ -14,7 +14,7 @@ W="-Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -W
 S=$top/src/main/verilog
 cd "$L"
 $V --binary --timing -O3 --x-assign 0 --x-initial 0 -j 4 $W --top-module tb -Mdir "$out/obj" -o ../sd_tb "$@" "+define+BOOT_HEX=\"$out/boot_sdsim.hex\"" "+incdir+$here/../src" "+incdir+$S" \
-  "$here/tb_sd.sv" fpga/tb/sd_model.sv "$here/../src/sd_periph.sv" "$here/../src/sdhci_regs.sv" "$here/../src/video_periph.sv" "$here/../src/fstore2.v" "$here/../src/fb_ram.sv" "$here/../src/hdmi_adv7511.sv" \
+  "$here/tb_sd.sv" fpga/tb/sd_model.sv "$here/../src/sd_periph.sv" "$here/../src/sdhci_regs.sv" "$here/../src/video_periph.sv" "$here/../src/fstore2.v" "$here/../src/fb_ddr.sv" "$here/ddr_native_model.sv" "$here/../src/hdmi_adv7511.sv" \
   "$here/../src/sd_top.sv" "$here/../src/sd_cmd_serial_host.v" "$here/../src/sd_data_serial_host.sv" "$here/../src/sd_crc_7.v" "$here/../src/sd_crc_16.v" \
   fpga/rtl/legend64_soc.sv fpga/rtl/legend_cache.sv fpga/rtl/legend_ram.sv fpga/rtl/legend_uart16550.sv fpga/rtl/legend_plic.sv \
   fpga/rtl/legend_eth.sv fpga/rtl/legend_mdio.sv fpga/rtl/legend_flash.sv rtl/legend64.sv rtl/legend64_rvc.sv rtl/legend64_fpu.sv rtl/legend64_vec.sv > "$out/verilator.log" 2>&1 || { grep -A6 "%Error" "$out/verilator.log" | head -40; exit 1; }

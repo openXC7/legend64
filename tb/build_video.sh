@@ -9,5 +9,5 @@ T=${LEGEND64_TOOLS:-$HOME/riscv}
 V=${VERILATOR:-verilator}; [ -z "$VERILATOR" ] && [ -x "$T/tools/verilator/bin/verilator" ] && V=$T/tools/verilator/bin/verilator
 W="-Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -Wno-DECLFILENAME -Wno-BLKSEQ -Wno-TIMESCALEMOD -Wno-INITIALDLY -Wno-MULTITOP"
 $V --binary --timing -O3 --x-assign 0 --x-initial 0 -j 4 $W --top-module tb -Mdir "$out/obj" -o ../video_tb "$@" "+incdir+$here/../src" \
-  "$here/tb_video.sv" "$here/../src/video_periph.sv" "$here/../src/fstore2.v" "$here/../src/fb_ram.sv" "$here/../src/hdmi_adv7511.sv" > "$out/verilator.log" 2>&1 || { grep -A6 "%Error" "$out/verilator.log" | head -40; exit 1; }
+  "$here/tb_video.sv" "$here/ddr_native_model.sv" "$here/../src/video_periph.sv" "$here/../src/fstore2.v" "$here/../src/fb_ddr.sv" "$here/../src/ddr_share.sv" "$here/../src/hdmi_adv7511.sv" > "$out/verilator.log" 2>&1 || { grep -A6 "%Error" "$out/verilator.log" | head -40; exit 1; }
 echo "built $out/video_tb"

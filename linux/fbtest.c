@@ -1,4 +1,4 @@
-// fbtest: a test picture and a moving pattern on /dev/fb0 (the lowRISC frame buffer: 1024 x 768, a byte a pixel,
+// fbtest: a test picture and a moving pattern on /dev/fb0 (the lowRISC frame buffer: 1920 x 1080, a byte a pixel,
 // 256 colours). Usage: fbtest [seconds of animation, default 20]
 #include <linux/fb.h>
 #include <stdint.h>
@@ -81,7 +81,7 @@ static int main_(int argc, char **argv) {
   for (int x = 32; x <= 992; x += 32) for (int y = 432; y <= 560; y++) px(x, y, 255);
   for (int y = 432; y <= 560; y += 32) for (int x = 32; x <= 992; x++) px(x, y, 255);
   for (int x = 32; x < 992; x++) if ((x / 1) & 1) for (int y = 440; y < 456; y++) px(x, y, 255);     // one-pixel stripes
-  text(40, 584, "1024x768x8  legend64 fb", RGB(5, 5, 0), 4);
+  text(40, 584, "1920x1080x8  legend64 fb", RGB(5, 5, 0), 4);
   // animation: a ball bouncing in the lower band, with the frame rate measured
   int bx = 100, by = 660, dx = 7, dy = 5, R = 28, frames = 0; t0 = ms_now();
   while (ms_now() - t0 < secs * 1000L) {

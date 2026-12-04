@@ -15,7 +15,9 @@ which is the SD section of `periph_soc.sv` on legend64's register port; and its 
 | `src/sd_data_serial_host.sv` | `src/main/verilog`'s, with three changes made for this board (below) |
 | `src/video_periph.sv` | lowRISC's text display on the register port, and its picture on HDMI |
 | `src/fstore2.v`, `src/font.vh` | `src/main/verilog`'s display, changed for a digital output (below), and its font |
-| `src/fb_ram.sv` | the memory of the display's graphics: a frame buffer of 1024 x 768 bytes |
+| `src/fb_ddr.sv`, `src/ddr_share.sv` | the display's graphics: a frame buffer of 1920 x 1080 pixels of 32 bits in the main memory, and the memory controller's port shared with the cache |
+| `src/fb_ram.sv` | the graphics' block memory of bitstream 00003023 (1920 x 1080 bytes, two clocks): not built now |
+| `hdmi_test/` | a test card on HDMI and nothing else, built in a few minutes: `make hdmi-test` |
 | `src/hdmi_adv7511.sv` | the HDMI transmitter's side, from the z86 PC's VC707 board |
 | `constraint/sd.xdc` | the SD clock; the pins are in legend64's `fpga/legend64_vc707.xdc` |
 | `constraint/hdmi.xdc` | the HDMI transmitter's pins and the I2C bus |
@@ -27,13 +29,17 @@ which is the SD section of `periph_soc.sv` on legend64's register port; and its 
 | `tb/` | simulation with a card model: `make sim`; the display on its own: `make sim-video` |
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
 | `linux/lowrisc_con.c`, `linux/lowrisc_fb.c` | Linux 6.18: the console on the display's text; the frame buffer of its graphics |
-| `linux/fbtest.c` | a test picture and a moving one on `/dev/fb0` |
-| `linux/vplasma.c` | a plasma on `/dev/fb0` drawn by a C loop and by the vector extension in turn |
+| `linux/fbtest.c` | a test picture and a moving one on `/dev/fb0` (a byte a pixel: bitstreams to 00003023) |
+| `linux/vplasma.c` | a plasma on `/dev/fb0` drawn by a C loop and by the vector extension in turn (a byte a pixel likewise) |
+| `linux/fbload.c` | a load on the memory or the frame buffer, with the frame buffer's counts of late scan lines and changed frames before and after |
+| `linux/showpic.c`, `script/mkpic.py` | a picture on `/dev/fb0`, and the file it shows made from a PNG or JPEG |
+| `linux/slideshow.c`, `script/mkslides.py` | pictures in turn on `/dev/fb0` with their captions, and the slides made from a web gallery's page |
 
 Memory map: the SD host's registers are doublewords at `0x4000_8000` (the register numbers of
 lowRISC's drivers), its buffer is at `0x4000_c000`, its interrupt is PLIC source 4. The display's text is at
 `0x4000_4000` (16 KiB), its registers and palette at `0x4000_e000`, its font at `0x4000_f000`, and the frame buffer of its graphics at
-`0x4010_0000`: the register port is 2 MiB here (`DCSR_AW` of `legend64_soc`). Everything else is legend64's map.
+`0x4080_0000` (8 MiB): the register port is 16 MiB here (`DCSR_AW` of `legend64_soc` is 24; what is not one of these is
+answered and ignored). Everything else is legend64's map.
 
 DMA: with register 10 set to the data's address in main memory (a multiple of 8, bit 0 set), 512-byte blocks
 go between the card and main memory (legend64's device port into the cache, which the Ethernet MAC shares)
@@ -181,7 +187,8 @@ set-up sent again about once a second so that a monitor plugged in later comes u
 PC's (`boards/vc707/rtl/z86_vc707_hdmi.sv` there, where it carries the PC's VGA at 25 MHz), unchanged but for
 its flip-flops being asked into the pads.
 
-At 75 MHz the clock is that of VESA's 1024 x 768 at 70 Hz (1328 x 806 in all, both syncs low), and the display
+To bitstream 00003021 the pixel clock was the system clock (from 00003023 it is its own: the section after
+next). At 75 MHz the clock is that of VESA's 1024 x 768 at 70 Hz (1328 x 806 in all, both syncs low), and the display
 leaves reset set for it: 128 columns by 32 rows of 8 x 24 cells (each row of the font on two lines), with its
 font, its palette and a screen of spaces, so there is a picture without software. The boot monitor shows on it
 what it sends to the UART (`-DLOWRISC_HID`, `sw/lowrisc_hid.h`). For another system clock the timing
@@ -192,8 +199,8 @@ registers want other numbers (a build at 65 MHz would have the 60 Hz mode's cloc
 | `0x4000_4000` | the text: cell (row, column) is the 16 bits at `2 * (128 * row + column)`: character, colour `<< 8`, background `<< 12` |
 | `0x4000_e000 + 8 n` | register n: 1 cursor's row of the font, 2 cursor column, 3 cursor row, 4 and 5 horizontal sync from pixel to pixel, 6 line length - 2, 7 and 9 vertical sync from the end of line to the end of line, 8 lines in a frame - 2, 11 and 12 picture from line to line, 13 and 14 from pixel to pixel, 15 pixels in a cell - 1, 16 rows in a cell - 1, 17 clocks in a pixel - 1, 18 bit 0 and bit 1 horizontal and vertical sync low when active, bit 2 a font row on one line and not two; 32 to 47 the palette, `0xRRGGBB` |
 | `0x4000_f000` | the font, written a byte at a time: 16 rows for each of 128 characters, the leftmost pixel in bit 7 |
-| `0x4000_e000 + 8 (256 + n)` | colour n of the graphics' 256, `0xRRGGBB`; register 0 bit 0 shows the graphics in place of the text |
-| `0x4010_0000` | the graphics' frame buffer: the pixel at (x, y) is the byte at `1024 y + x` |
+| `0x4000_e000` | register 0 bit 0 shows the graphics in place of the text |
+| `0x4080_0000` | the graphics' frame buffer: the pixel at (x, y) is the 32 bits at `4 * (1920 y + x)`, `0x00RRGGBB` (to 00003021: a byte of 256 colours at `0x4010_0000 + 1024 y + x`) |
 
 What differs from `src/main/verilog/fstore2.v` is in the head of `src/fstore2.v`: one clock, a data enable,
 syncs of the standard's lengths and polarity (registers 9 and 18 are new), the picture, the syncs and the
@@ -202,7 +209,7 @@ already in the font memory (`script/mkfont.py`). The keyboard of `periph_soc.sv`
 PS/2 socket.
 
 Graphics, after the frame buffer of lowRISC's later systems (lowrisc-chip's branch `ariane-v0.7`, where it was
-640 x 480 within the text's picture): with register 0 bit 0 set the picture is a frame buffer of 1024 x 768
+640 x 480 within the text's picture), as it was to bitstream 00003021: with register 0 bit 0 set the picture is a frame buffer of 1024 x 768
 bytes, each one of 256 colours, in block memory (`fb_ram.sv`, 192 of the device's 1030 blocks); the text and
 its registers are kept meanwhile. The monitor's `v` reads and writes it with accesses of every size and shows
 a picture of the 256 colours for four seconds.
@@ -211,9 +218,9 @@ Linux (6.18; both drivers are built in, and a device tree has one or the other, 
 registers; `console=tty0` beside the serial console puts the kernel's messages on the screen):
 
 * `linux/lowrisc_con.c`, `compatible = "lowrisc-vga"` (`VIDEO=lowrisc` to legend64's `linux/build-dtb.sh`): the
-  virtual terminal on the display's text, 128 x 32, in the PC's sixteen colours. From lowRISC's `lowrisc-con.c`.
+  virtual terminal on the display's text, 128 x 32 (120 x 45 from 00003023), in the PC's sixteen colours. From lowRISC's `lowrisc-con.c`.
 * `linux/lowrisc_fb.c`, `compatible = "lowrisc-fb"` (`VIDEO=lowrisc-fb`): the frame buffer, with the kernel's
-  frame buffer console on it (128 x 48) and `/dev/fb0` for programs to map. After lowRISC's `lowrisc_fb.c`.
+  frame buffer console on it (128 x 48; 192 x 60 from 00003025) and `/dev/fb0` for programs to map. After lowRISC's `lowrisc_fb.c`.
 
 The SD host's node must end before the display's registers (`reg` of 0x5000 bytes at `0x4000_8000`): with the
 whole 32 KiB it once had, the kernel gives the registers to one driver and refuses the other, and there is no
@@ -266,8 +273,75 @@ LMUL 8, written straight into the frame buffer; it draws five seconds with the C
 one in turn and writes each one's frame rate on the screen. Measured: 8.2 frames a second scalar, 49.5 vector
 (six times), with the two pictures the same to the pixel.
 
+## 1920 x 1080, and the graphics in the main memory (bitstreams 00003023 to 00003027)
+
+The pixel clock is the display's own from 00003023: an MMCM makes 148.5 MHz from the board's 200 MHz
+(`g_pix` in `chip_top.sv`; the two clocks are declared unrelated in `constraint/hdmi.xdc`), and the display
+leaves reset set for CEA's 1920 x 1080 at 60 Hz (2200 x 1125 in all, both syncs high): 120 columns by 45 rows
+of 16 x 24 cells. `fstore2.v` has two clocks for it, the register port's and the pixels'.
+
+00003023 kept the graphics a byte a pixel in block memory (1920 x 1080: 512 of the device's 1030 blocks, 81 %
+of them used in all). From 00003024 the frame buffer is 32 bits a pixel (`0x00RRGGBB`: Linux's XRGB8888) in
+the last 8 MiB of the DDR3, which the device tree therefore keeps from Linux (`memory` is 0x3f80_0000 long);
+block memory is back to 32 %.
+
+* `ddr_share.sv` puts the display beside the cache's line adapter on LiteDRAM's native port. The cache goes
+  first whenever both wait; two short queues remember whose each read's data and each write's data is (the
+  controller keeps the order of the commands).
+* `fb_ddr.sv` reads the picture ahead: a scan line is 120 lines of the memory, read with up to eight commands
+  on their way into a buffer of four scan lines (eight block memories), from two scan lines before it is
+  shown, the first of a frame in the flyback. The pixel side reads the buffer on its own clock.
+* The processor's side is still the register port, at `0x4080_0000`: the frame buffer is not behind the cache
+  (which writes back when it pleases, and the display reads the memory itself). Written bytes are gathered
+  into four lines kept in `fb_ddr.sv`, each sent to the memory with its byte enables when its place is wanted,
+  when it is read, or within half a millisecond; a read is from one more line kept there.
+* Scrolling (00003025): the screen's first scan line is a register, taken at a frame's beginning, and the
+  picture goes round at 1080, so a text screen is scrolled by one write and a row cleared. `lowrisc_fb.c`
+  offers it as wrap-around panning (`ywrapstep`); the kernel's console uses it with
+  `CONFIG_FRAMEBUFFER_CONSOLE_LEGACY_ACCELERATION` and a font whose height divides 1080 (`CONFIG_FONT_10x18`:
+  192 x 60). Without it the console draws every character again for each new line.
+
+The last memory line of the 8 MiB is not memory but the frame buffer's own registers (doublewords at
+`0x40ff_ffc0`):
+
+| | |
+|---|---|
+| 0 | scan lines that began before they were all fetched |
+| 1 | scan lines fetched |
+| 2 | lines of the memory written |
+| 3 | the scan line being fetched and the scan lines begun this frame |
+| 4 | written: bits 10:0 the memory's scan line shown at the top, 26:16 the number the picture goes round in (0 leaves it) |
+| 5 | written: bits 3:0 reads on their way at once (8), bit 4 reads and writes kept apart in `ddr_share.sv`, 11:8 clocks between them |
+| 6 | a sum over all the lines fetched for the last whole frame, and above it the number of frames whose sum was not the one before's |
+
+Registers 5 and 6 were put in to find a fault and are left there. In 00003024 and 00003025 a picture that was
+being drawn showed bursts of wrong pixels: after the command of a written line had gone, the picture's reads
+went on while the write's data was waited for, but with the written line's address, so the display was given
+what had just been drawn in place of its own sixteen pixels. No scan line was late (register 0 stood at
+nought), and the simulation had drawn almost nothing while it compared a frame. Register 6 counted it on the
+board (a still picture, six seconds of each load: 272 of 360 frames changed while the frame buffer was written,
+none with reads and writes kept apart or under any other load), and `tb_video.sv` now draws all through a
+compared frame (405 728 wrong pixels with the old line, none with the address taken from the command's kind).
+Fixed in 00003027.
+
+Tried on the board (00003027, 75 MHz: worst slack +0.327 ns, hold +0.049 ns; kernel 6.18 with the drivers
+here, Debian from the card by `sdhci`; an iiyama ProLite X2483HSU on the HDMI connector):
+
+* the monitor's text and its `v`, Linux's frame buffer console at 192 x 60 scrolling by the register;
+* a still picture with the memory copied at 43 MB/s, the frame buffer read at 34 MB/s and written at 39 MB/s:
+  no frame changed, no scan line late (`linux/fbload.c`, which makes one kind of load and reads the registers above);
+* `showpic` and `slideshow` (52 pictures of 24 bits, started by systemd at boot).
+
+A build aiming at 100 MHz (00003022) missed timing by 0.8 ns and restarted the kernel a second into its
+boot: the system stays at 75 MHz.
+
+`linux/fbtest.c` and `linux/vplasma.c` are still written for a byte a pixel and stop on this frame buffer.
+
+    make hdmi-test       # build/hdmi_test/hdmi_test.bit: a test card; colour bars and whole colours on the push-buttons
+    make sim-hdmi-test
+
 In simulation (`make sim-video`, then `build/sim-video/video_tb +ppm=<file>`) text is written through the
-register port and a frame is measured at the pins: 1328 x 806 clocks, a picture of 1024 x 768, the syncs' lengths
+register port and a frame is measured at the pins: 2200 x 1125 clocks, a picture of 1920 x 1080, the syncs' lengths
 and place, the set-up's I2C messages; the frame is written out as a picture. Then the frame buffer is written
 and every pixel of a frame of graphics compared at the pins (`+gppm=<file>` for that picture). `make sim` has
 the display beside the SD host: the monitor's prompt must be on its screen at the end (`+screen` prints the

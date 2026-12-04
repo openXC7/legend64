@@ -1,5 +1,5 @@
 # See LICENSE for license details.
-# HDMI: the ADV7511 (U48), 36 data bits, its clock the system clock; set up over the board's main I2C bus
+# HDMI: the ADV7511 (U48), 36 data bits, its clock the display's own pixel clock (148.5 MHz, g_pix.u_mmcm_pix); set up over the board's main I2C bus
 # (PCA9548 at 0x74, channel 5). From the z86 PC's VC707 board (boards/vc707/constraints).
 set_property -dict {PACKAGE_PIN AM22 IOSTANDARD LVCMOS18} [get_ports {HDMI_D[0]}]
 set_property -dict {PACKAGE_PIN AL22 IOSTANDARD LVCMOS18} [get_ports {HDMI_D[1]}]
@@ -49,3 +49,9 @@ set_property -dict {PACKAGE_PIN AY42 IOSTANDARD LVCMOS18} [get_ports IIC_MUX_RES
 # in the pads half a clock before the edge of HDMI_CLK that the ADV7511 takes them on
 set_false_path -to [get_ports {IIC_SCL_MAIN IIC_SDA_MAIN IIC_MUX_RESET_B HDMI_SPDIF}]
 set_false_path -from [get_ports IIC_SDA_MAIN]
+# The pixel clock comes from the board's 200 MHz clock through an MMCM of its own and has nothing to keep with
+# any other clock: the display's registers and palettes are set on the system clock and then left, and its
+# memories have a side on each clock.
+if {[llength [get_cells -quiet g_pix.u_mmcm_pix]]} {
+    set_clock_groups -asynchronous -group [get_clocks -of_objects [get_pins g_pix.u_mmcm_pix/CLKOUT0]]
+}

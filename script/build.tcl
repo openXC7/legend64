@@ -44,7 +44,7 @@ read_verilog -sv [list \
     $root/fpga/rtl/legend64_soc.sv $brd/src/chip_top.sv $root/fpga/rtl/legend_sgmii.sv \
     $root/fpga/rtl/legend_flash.sv $root/fpga/rtl/legend_reconfig.sv \
     $brd/src/sd_periph.sv $brd/src/sdhci_regs.sv $brd/src/sd_data_serial_host.sv $brd/src/sd_top.sv \
-    $brd/src/video_periph.sv $brd/src/hdmi_adv7511.sv $brd/src/fb_ram.sv \
+    $brd/src/video_periph.sv $brd/src/hdmi_adv7511.sv $brd/src/fb_ddr.sv $brd/src/ddr_share.sv \
     $eth/eth_mac_1g.sv $eth/axis_gmii_rx.sv $root/fpga/third_party/verilog-ethernet/axis_gmii_tx.sv $eth/rgmii_lfsr.sv]
 read_verilog [list $eth/liteeth_sgmii_phy.v $brd/src/sd_cmd_serial_host.v $brd/src/sd_crc_7.v $brd/src/sd_crc_16.v $brd/src/fstore2.v]
 if {$litedram} {

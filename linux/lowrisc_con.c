@@ -6,7 +6,8 @@
  * the console interface of Linux 6.18 for the legend64 system on the VC707 (lowrisc-chip
  * fpga/board/vc707: video_periph.sv, the display on the board's HDMI connector).
  *
- * The display is 128 columns by 32 rows of 16-bit cells laid out as a PC's text screen is: the
+ * The display is 120 columns by 45 rows (1920 x 1080; a row of its memory is 128 cells, the last eight
+ * not shown) of 16-bit cells laid out as a PC's text screen is: the
  * character, its colour in bits 11:8, the background's in bits 14:12, with the PC's palette. So the
  * virtual terminal's cells are written to it as they are. Only the first 128 characters have a
  * shape; a cell is written with one 16-bit store and the screen is moved a doubleword at a time (the
@@ -25,9 +26,10 @@
 #include <linux/vt_kern.h>
 
 #define DRIVER_NAME	"lowrisc-vga"
-#define LR_COLS		128
-#define LR_ROWS		32
-#define LR_QROW		(LR_COLS / 4)		/* doublewords in a row */
+#define LR_STRIDE	128			/* cells in a row of the text memory */
+#define LR_COLS		120			/* of which the screen shows these */
+#define LR_ROWS		45
+#define LR_QROW		(LR_STRIDE / 4)		/* doublewords in a row */
 #define LR_REG_CURSV	1			/* the row of the font the cursor is on: past the cell, none */
 #define LR_REG_XCUR	2
 #define LR_REG_YCUR	3
@@ -37,12 +39,12 @@ static void __iomem *lr_text, *lr_regs;
 static inline void lr_cell(unsigned int y, unsigned int x, u16 c)
 {
 	if (y < LR_ROWS && x < LR_COLS)
-		writew(c, lr_text + 2 * (y * LR_COLS + x));
+		writew(c, lr_text + 2 * (y * LR_STRIDE + x));
 }
 
 static const char *lowrisc_con_startup(void)
 {
-	return "lowRISC text display 128x32";
+	return "lowRISC text display 120x45";
 }
 
 static void lowrisc_con_init(struct vc_data *vc, bool init)

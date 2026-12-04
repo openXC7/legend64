@@ -4,6 +4,8 @@
 #   make sim        the SD slot's simulation with a card model         -> build/sim/sd_tb (run from $(LEGEND64))
 #   make sim-video  the text display's simulation on its own           -> build/sim-video/video_tb
 #   make bitstream  Vivado: synthesis to bitstream                     -> build/out/chip_top.bit
+#   make hdmi-test  a test card on HDMI and nothing else (hdmi_test/), a few minutes -> build/hdmi_test/hdmi_test.bit
+#   make sim-hdmi-test  its simulation: the frame's timing, and every pixel against the card
 # LEGEND64: the legend64 checkout (its dual-issue branch, with the register port's memory form);
 # LEGEND64_TOOLS: the checkout that has tools/ (the RISC-V toolchain, Verilator) if that is another one.
 LEGEND64       ?= $(HOME)/riscv/build/dual-issue
@@ -12,7 +14,7 @@ LEGEND64_TOOLS ?= $(HOME)/riscv
 LITEDRAM ?= $(LEGEND64_TOOLS)/fpga/litedram/build75
 PERIOD   ?= 13.333
 CLK_HZ   ?= 75000000
-BUILD_ID ?= 00003021
+BUILD_ID ?= 00003027
 DUAL     ?= 1
 # the vector extension in the core (legend64's rtl/legend64_vec.sv)
 RVV      ?= 1
@@ -39,4 +41,14 @@ bitstream: monitor
 	  -tclargs $(LEGEND64) $(OUT)/out $(PERIOD) $(CLK_HZ) $(BUILD_ID) litedram 14 8 8 12 1 > $(OUT)/out/vivado.out 2>&1
 	@grep -a "STAGE" $(OUT)/out/vivado.out | grep -v puts
 
-.PHONY: monitor sim sim-video bitstream
+hdmi-test:
+	@mkdir -p $(OUT)/hdmi_test
+	python3 hdmi_test/mkcard.py $(OUT)/hdmi_test
+	cd $(OUT)/hdmi_test && $(VIVADO) -mode batch -nojournal -log $(OUT)/hdmi_test/vivado.log -source $(here)/hdmi_test/build.tcl \
+	  -tclargs $(OUT)/hdmi_test 8 > $(OUT)/hdmi_test/vivado.out 2>&1
+	@grep -a "STAGE" $(OUT)/hdmi_test/vivado.out | grep -v puts
+
+sim-hdmi-test:
+	LEGEND64_TOOLS=$(LEGEND64_TOOLS) hdmi_test/sim.sh $(OUT)/sim-hdmi-test
+
+.PHONY: monitor sim sim-video bitstream hdmi-test sim-hdmi-test
