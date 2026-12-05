@@ -70,6 +70,13 @@ module chip_top #(
     parameter bit          LINKED_MEM       = 1'b1,  // with DUAL_ISSUE: see legend64
     parameter bit          SDCARD           = 1'b1,  // the SD card slot (sd_periph.sv); 0: its pins are left alone
     parameter bit          VIDEO            = 1'b1,  // the text display on HDMI (video_periph.sv); 0: its pins are idle
+    // The HDMI pixel clock, from an MMCM of its own on the board's 200 MHz: 200 / PIX_DIVCLK * PIX_MULT / PIX_DIV,
+    // which PIX_HZ must say (148.5 MHz as it stands: 1920 x 1080 at 60 Hz). It has nothing to do with the
+    // system clock or the memory's; the display's timing registers are the software's to set for it.
+    parameter int          PIX_DIVCLK       = 10,
+    parameter real         PIX_MULT         = 37.125,
+    parameter real         PIX_DIV          = 5.000,
+    parameter int unsigned PIX_HZ           = 148_500_000,
     parameter bit          RVV              = 1'b0   // the core has the vector extension (legend64_vec.sv, VLEN 128)
 ) (
     input  wire        sys_clk_p,
@@ -369,7 +376,7 @@ module chip_top #(
   generate if (VIDEO && SYNC_CLK) begin : g_pix
     wire pix_u, pix_fb, pix_locked;
     MMCME2_BASE #(
-        .CLKIN1_PERIOD(5.000), .DIVCLK_DIVIDE(10), .CLKFBOUT_MULT_F(37.125), .CLKOUT0_DIVIDE_F(5.000)
+        .CLKIN1_PERIOD(5.000), .DIVCLK_DIVIDE(PIX_DIVCLK), .CLKFBOUT_MULT_F(PIX_MULT), .CLKOUT0_DIVIDE_F(PIX_DIV)
     ) u_mmcm_pix (
         .CLKIN1(freq_ref), .CLKFBIN(pix_fb), .CLKFBOUT(pix_fb), .CLKFBOUTB(),
         .CLKOUT0(pix_u), .CLKOUT0B(), .CLKOUT1(), .CLKOUT1B(), .CLKOUT2(), .CLKOUT2B(),
@@ -389,7 +396,7 @@ module chip_top #(
   end endgenerate
   generate if (VIDEO) begin : g_video
     wire scl_t, sda_t, sda_i;
-    video_periph #(.PIX_HZ(SYNC_CLK ? 148_500_000 : CLK_HZ)) u_video (
+    video_periph #(.PIX_HZ(SYNC_CLK ? PIX_HZ : CLK_HZ)) u_video (
         .clk(clk_sys), .rst(rst_sys), .pclk(pix_clk), .prst(pix_rst),
         .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
         .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[20:1]),
@@ -414,7 +421,12 @@ module chip_top #(
   legend64_soc #(.DCSR_AW(24), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
-                .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .RVV(RVV)) u_soc (
+                .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .RVV(RVV)
+`ifdef LEGEND_BITMANIP
+                // a legend64 that has the bit-manipulation and cryptography instructions (its legend64_bm.sv)
+                , .BITMANIP(1'b1)
+`endif
+                ) u_soc (
       .clk(clk_sys), .rst(rst_sys), .ddr_ready(ddr_ready || LITEDRAM), .ddr_soft(LITEDRAM),
       .clk_meas_hz,
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,

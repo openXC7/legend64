@@ -37,8 +37,26 @@ file mkdir $out
 create_project -in_memory -part xc7vx485tffg1761-2
 set_property board_part xilinx.com:vc707:part0:1.4 [current_project]
 
+# the core: legend64, or (LEGEND_CORE=wally, CVW=<cvw checkout>) Wally in its place (wally/legend64_wally.sv)
+set core_src [list $root/rtl/legend64.sv $root/rtl/legend64_rvc.sv $root/rtl/legend64_fpu.sv $root/rtl/legend64_vec.sv]
+# (a legend64 checkout with the bit-manipulation unit has one file more)
+if {[file exists $root/rtl/legend64_bm.sv]} {lappend core_src $root/rtl/legend64_bm.sv}
+set core_inc {}
+if {[info exists ::env(LEGEND_CORE)] && $::env(LEGEND_CORE) eq "wally"} {
+    set cvw $::env(CVW)
+    # its configuration (wally/mkconfig.sh): WALLY_CONFIG, or wally/config
+    set wcfg $brd/wally/config
+    if {[info exists ::env(WALLY_CONFIG)]} {set wcfg $::env(WALLY_CONFIG)}
+    set core_src [list $cvw/src/cvw.sv $brd/wally/legend64_wally.sv $wcfg/adrdecs.sv]
+    foreach f [lsort [exec find $cvw/src -name *.sv]] {
+        if {[string match */uncore/* $f] || [string match */rvvi/* $f] || [string match */cvw.sv $f] ||
+            [string match */adrdecs.sv $f] || [string match */wallypipelinedsoc.sv $f]} continue
+        lappend core_src $f
+    }
+    set core_inc [list $wcfg $cvw/config/shared]
+}
+read_verilog -sv $core_src
 read_verilog -sv [list \
-    $root/rtl/legend64.sv $root/rtl/legend64_rvc.sv $root/rtl/legend64_fpu.sv $root/rtl/legend64_vec.sv \
     $root/fpga/rtl/legend_uart16550.sv $root/fpga/rtl/legend_plic.sv $root/fpga/rtl/legend_eth.sv $root/fpga/rtl/legend_mdio.sv \
     $root/fpga/rtl/legend_ram.sv $root/fpga/rtl/legend_cache.sv $root/fpga/rtl/mig_line_adapter.sv $root/fpga/rtl/litedram_line_adapter.sv \
     $root/fpga/rtl/legend64_soc.sv $brd/src/chip_top.sv $root/fpga/rtl/legend_sgmii.sv \
@@ -62,7 +80,15 @@ set_property PROCESSING_ORDER LATE [get_files sd.xdc]
 read_xdc -unmanaged $brd/constraint/hdmi.xdc
 set_property PROCESSING_ORDER LATE [get_files hdmi.xdc]
 
-synth_design -top chip_top -include_dirs [list $brd/src $lr/src/main/verilog] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
+# LEGEND_BM=1: the core with its bit-manipulation unit (a legend64 checkout that has rtl/legend64_bm.sv)
+set bmdef {}
+if {[info exists ::env(LEGEND_BM)] && $::env(LEGEND_BM) eq "1"} {set bmdef [list -verilog_define LEGEND_BITMANIP]}
+# LEGEND_PIX="<divclk> <mult> <div> <hz>": the HDMI pixel clock's MMCM (chip_top's PIX_*), 148.5 MHz if not given
+if {[info exists ::env(LEGEND_PIX)] && [llength $::env(LEGEND_PIX)] == 4} {
+    lassign $::env(LEGEND_PIX) pdc pm pd phz
+    lappend bmdef -generic PIX_DIVCLK=$pdc -generic PIX_MULT=$pm -generic PIX_DIV=$pd -generic PIX_HZ=$phz
+}
+synth_design {*}$bmdef -top chip_top -include_dirs [concat $core_inc [list $brd/src $lr/src/main/verilog]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
     -generic LITEDRAM=1'b$litedram -generic SYS_DIV=$sys_div -generic CLK_HZ=$clk_hz -generic BUILD_ID=32'h$build_id \
     -generic BOOT_HEX=$boothex -generic DUAL_ISSUE=$dual -generic RVV=1'b$rvv -generic SDCARD=1'b$sdcard -generic CACHE_LINES_LOG2=$cache_log2 -generic TLB_ENTRIES=$tlb_entries -generic TX_IFG=$tx_ifg -generic SYNC_CLK=1'b$sync
 write_checkpoint -force $out/synth.dcp
