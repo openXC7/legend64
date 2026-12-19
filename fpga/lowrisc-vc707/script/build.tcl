@@ -4,9 +4,8 @@
 # usage: vivado -mode batch -source build.tcl -tclargs <legend64 checkout> <out_dir> <sys_div> <clk_hz> <build_id_hex> [mig|litedram]
 #        [cache_lines_log2 (10 = 64 KiB)] [tlb_entries (8)] [threads (8)] [tx_ifg bytes (12)]
 #        [sync (0): 1 puts the core on the LiteDRAM controller's own clock]
-# The lowrisc-chip checkout is found from this script's place.
-set lr [file normalize [file dirname [info script]]/../../../..]
-set brd $lr/fpga/board/vc707
+# This board's sources are found from this script's place (fpga/lowrisc-vc707 in the legend64 checkout).
+set brd [file normalize [file dirname [info script]]/..]
 lassign $argv root out sys_div clk_hz build_id ddr cache_log2 tlb_entries threads tx_ifg sync
 if {$tx_ifg eq ""} {set tx_ifg 12}
 if {$sync eq ""} {set sync 0}
@@ -88,7 +87,7 @@ if {[info exists ::env(LEGEND_PIX)] && [llength $::env(LEGEND_PIX)] == 4} {
     lassign $::env(LEGEND_PIX) pdc pm pd phz
     lappend bmdef -generic PIX_DIVCLK=$pdc -generic PIX_MULT=$pm -generic PIX_DIV=$pd -generic PIX_HZ=$phz
 }
-synth_design {*}$bmdef -top chip_top -include_dirs [concat $core_inc [list $brd/src $lr/src/main/verilog]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
+synth_design {*}$bmdef -top chip_top -include_dirs [concat $core_inc [list $brd/src]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
     -generic LITEDRAM=1'b$litedram -generic SYS_DIV=$sys_div -generic CLK_HZ=$clk_hz -generic BUILD_ID=32'h$build_id \
     -generic BOOT_HEX=$boothex -generic DUAL_ISSUE=$dual -generic RVV=1'b$rvv -generic SDCARD=1'b$sdcard -generic CACHE_LINES_LOG2=$cache_log2 -generic TLB_ENTRIES=$tlb_entries -generic TX_IFG=$tx_ifg -generic SYNC_CLK=1'b$sync
 write_checkpoint -force $out/synth.dcp

@@ -4,7 +4,7 @@
 # LEGEND64: the legend64 checkout; CVW: the cvw checkout; LEGEND64_TOOLS: where tools/verilator is.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-L=${LEGEND64:-$HOME/riscv/build/dual-issue}; T=${LEGEND64_TOOLS:-$HOME/riscv}; C=${CVW:-$HOME/cvw}
+L=${LEGEND64:-$(cd "$(dirname "$0")/../../.." && pwd)}; T=${LEGEND64_TOOLS:-$(cd "$(git -C "$L" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)}; C=${CVW:-$HOME/cvw}
 $here/mkconfig.sh $C $here/config > /dev/null
 V=verilator; [ -x $T/tools/verilator/bin/verilator ] && V=$T/tools/verilator/bin/verilator
 W="-Wno-fatal -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -Wno-UNOPTFLAT -Wno-PINMISSING -Wno-DECLFILENAME -Wno-BLKSEQ -Wno-TIMESCALEMOD -Wno-GENUNNAMED -Wno-INITIALDLY -Wno-VARHIDDEN -Wno-IMPORTSTAR -Wno-UNSIGNED -Wno-CMPCONST -Wno-MULTIDRIVEN -Wno-BLKANDNBLK -Wno-STMTDLY -Wno-INFINITELOOP -Wno-SELRANGE"

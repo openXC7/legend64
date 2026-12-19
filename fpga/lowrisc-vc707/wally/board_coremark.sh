@@ -8,7 +8,7 @@
 set -u
 [ -n "${BOARD_LOCK_HELD:-}" ] || { echo "run this through board-run.sh" >&2; exit 2; }
 bit=${1:?bitstream}; d=${2:?directory}
-sc=${LEGEND64:-$HOME/riscv/build/dual-issue}/fpga/scripts
+sc=${LEGEND64:-$(cd "$(dirname "$0")/../../.." && pwd)}/fpga/scripts
 # the board may answer only as the monitor (its loader answers); a Linux there must be halted first, not here
 if ping -c 2 -W 1 192.168.1.51 > /dev/null && ! timeout 15 python3 $sc/netload.py 2>/dev/null | grep -q "monitor at"; then
   echo "192.168.1.51 answers and is not the monitor: halt what runs there first" >&2; exit 3

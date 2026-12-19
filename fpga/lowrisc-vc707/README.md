@@ -4,9 +4,15 @@ The lowRISC system for the Xilinx VC707 with the legend64 core in the place of R
 needs is taken from legend64's own VC707 system (its repository, branch `dual-issue`): the core and its
 cache, 1 GiB of DDR3 through a LiteDRAM controller (the Xilinx memory interface did not calibrate with
 it), SGMII Ethernet, the 16550 UART, the configuration flash, the boot monitor, OpenSBI and mainline
-Linux. From this repository comes the SD card: `sd_top` (`src/main/verilog`), in `src/sd_periph.sv`,
+Linux. From lowRISC's repository (lowrisc-chip, with this directory's history from lowrisc-fpga's
+`board/vc707`) comes the SD card: `sd_top` (lowrisc-chip's `src/main/verilog`), in `src/sd_periph.sv`,
 which is the SD section of `periph_soc.sv` on legend64's register port; and its text display, `fstore2`, in
 `src/video_periph.sv`, on the board's HDMI connector.
+
+It lives in legend64's repository as `fpga/lowrisc-vc707`, and builds against the checkout it is in:
+`make` here needs no `LEGEND64`. What it took from outside `board/vc707` is here too: `src/sd_defines.h`
+(OpenCores, LGPL 2.1), and lowRISC's licences, `LICENSE.Cambridge` (Apache 2.0) and `LICENSE.Berkeley`
+(BSD), which the files that say "See LICENSE" mean.
 
 | | |
 |---|---|

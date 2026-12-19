@@ -6,10 +6,11 @@
 #   make bitstream  Vivado: synthesis to bitstream                     -> build/out/chip_top.bit
 #   make hdmi-test  a test card on HDMI and nothing else (hdmi_test/), a few minutes -> build/hdmi_test/hdmi_test.bit
 #   make sim-hdmi-test  its simulation: the frame's timing, and every pixel against the card
-# LEGEND64: the legend64 checkout (its dual-issue branch, with the register port's memory form);
-# LEGEND64_TOOLS: the checkout that has tools/ (the RISC-V toolchain, Verilator) if that is another one.
-LEGEND64       ?= $(HOME)/riscv/build/dual-issue
-LEGEND64_TOOLS ?= $(HOME)/riscv
+# LEGEND64: the legend64 checkout, by default the one this directory is in (fpga/lowrisc-vc707);
+# LEGEND64_TOOLS: the checkout that has tools/ (the RISC-V toolchain, Verilator): by default its main
+# worktree, since a worktree has no tools/.
+LEGEND64       ?= $(abspath ../..)
+LEGEND64_TOOLS ?= $(abspath $(shell git -C $(LEGEND64) rev-parse --path-format=absolute --git-common-dir)/..)
 # the DDR3 controller: a LiteDRAM core generated for the clock (legend64's fpga/litedram), and the clock
 LITEDRAM ?= $(LEGEND64_TOOLS)/fpga/litedram/build75
 PERIOD   ?= 13.333
