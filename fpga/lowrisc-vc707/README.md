@@ -35,6 +35,7 @@ It lives in legend64's repository as `fpga/lowrisc-vc707`, and builds against th
 | `tb/` | simulation with a card model: `make sim`; the display on its own: `make sim-video` |
 | `linux/lowrisc_sd.c` | lowRISC's Linux driver brought to mainline 6.18 for this system |
 | `linux/lowrisc_con.c`, `linux/lowrisc_fb.c` | Linux 6.18: the console on the display's text; the frame buffer of its graphics |
+| `linux/build-kernel.sh` | the kernel with these drivers and legend64's Ethernet, from mainline 6.18.64, `lowrisc-vc707-kernel.patch` (their Kconfig and Makefile lines) and `lowrisc-vc707_defconfig` -> `build/linux/Image` |
 | `linux/fbtest.c` | a test picture and a moving one on `/dev/fb0` (a byte a pixel: bitstreams to 00003023) |
 | `linux/vplasma.c` | a plasma on `/dev/fb0` drawn by a C loop and by the vector extension in turn (a byte a pixel likewise) |
 | `linux/fbload.c` | a load on the memory or the frame buffer, with the frame buffer's counts of late scan lines and changed frames before and after |

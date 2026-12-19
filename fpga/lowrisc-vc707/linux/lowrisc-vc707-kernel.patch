@@ -1,0 +1,126 @@
+diff -ruN a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+--- a/drivers/mmc/host/Kconfig	2026-12-19 16:37:59.646839042 +0000
++++ b/drivers/mmc/host/Kconfig	2026-12-19 16:37:59.648007937 +0000
+@@ -1129,6 +1129,21 @@
+ config MMC_SDHCI_EXTERNAL_DMA
+ 	bool
+ 
++config MMC_LOWRISC
++	tristate "lowRISC SD host (legend64 on the VC707)"
++	depends on OF && HAVE_CLK && HAS_IOMEM
++	help
++	  The SD host of the lowRISC systems (sd_top) as legend64 has it on the VC707:
++	  "lowrisc-mmc" in the device tree.
++
++config MMC_SDHCI_LOWRISC
++	tristate "SDHCI on the lowRISC SD host (legend64 on the VC707)"
++	depends on OF && HAS_IOMEM && HAS_DMA
++	depends on MMC_SDHCI_PLTFM
++	help
++	  The same slot through the SD Host Controller standard's registers
++	  (sdhci_regs.sv): "lowrisc,sdhci" in the device tree.
++
+ config MMC_LITEX
+ 	tristate "LiteX MMC Host Controller support"
+ 	depends on ((PPC_MICROWATT || LITEX) && OF && HAVE_CLK) || COMPILE_TEST
+diff -ruN a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+--- a/drivers/mmc/host/Makefile	2026-12-19 16:37:59.654986752 +0000
++++ b/drivers/mmc/host/Makefile	2026-12-19 16:37:59.655840656 +0000
+@@ -106,6 +106,8 @@
+ cqhci-y					+= cqhci-core.o
+ cqhci-$(CONFIG_MMC_CRYPTO)		+= cqhci-crypto.o
+ obj-$(CONFIG_MMC_HSQ)			+= mmc_hsq.o
++obj-$(CONFIG_MMC_LOWRISC)		+= lowrisc_sd.o
++obj-$(CONFIG_MMC_SDHCI_LOWRISC)	+= sdhci-lowrisc.o
+ obj-$(CONFIG_MMC_LITEX)			+= litex_mmc.o
+ 
+ ifeq ($(CONFIG_CB710_DEBUG),y)
+diff -ruN a/drivers/net/ethernet/Kconfig b/drivers/net/ethernet/Kconfig
+--- a/drivers/net/ethernet/Kconfig	2026-12-19 16:37:59.692458926 +0000
++++ b/drivers/net/ethernet/Kconfig	2026-12-19 16:37:59.693293697 +0000
+@@ -72,6 +72,7 @@
+ source "drivers/net/ethernet/emulex/Kconfig"
+ source "drivers/net/ethernet/engleder/Kconfig"
+ source "drivers/net/ethernet/ezchip/Kconfig"
++source "drivers/net/ethernet/legend/Kconfig"
+ source "drivers/net/ethernet/faraday/Kconfig"
+ source "drivers/net/ethernet/freescale/Kconfig"
+ source "drivers/net/ethernet/fujitsu/Kconfig"
+diff -ruN a/drivers/net/ethernet/legend/Kconfig b/drivers/net/ethernet/legend/Kconfig
+--- a/drivers/net/ethernet/legend/Kconfig	1970-01-01 00:00:00.000000000 +0000
++++ b/drivers/net/ethernet/legend/Kconfig	2026-12-19 16:37:59.703674324 +0000
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config LEGEND_ETH
++	tristate "legend64 native descriptor-ring Ethernet MAC (legend,eth)"
++	depends on OF && HAS_IOMEM && HAS_DMA
++	select PHYLIB
++	help
++	  Ethernet MAC of the legend64 VC707 SoC.  It DMAs packets directly
++	  to and from system RAM (cache coherent, no IOMMU).
+diff -ruN a/drivers/net/ethernet/legend/Makefile b/drivers/net/ethernet/legend/Makefile
+--- a/drivers/net/ethernet/legend/Makefile	1970-01-01 00:00:00.000000000 +0000
++++ b/drivers/net/ethernet/legend/Makefile	2026-12-19 16:37:59.703706101 +0000
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_LEGEND_ETH) += legend_eth.o
+diff -ruN a/drivers/net/ethernet/Makefile b/drivers/net/ethernet/Makefile
+--- a/drivers/net/ethernet/Makefile	2026-12-19 16:37:59.699946196 +0000
++++ b/drivers/net/ethernet/Makefile	2026-12-19 16:37:59.700783397 +0000
+@@ -40,6 +40,7 @@
+ obj-$(CONFIG_NET_VENDOR_EMULEX) += emulex/
+ obj-$(CONFIG_NET_VENDOR_ENGLEDER) += engleder/
+ obj-$(CONFIG_NET_VENDOR_EZCHIP) += ezchip/
++obj-$(CONFIG_LEGEND_ETH) += legend/
+ obj-$(CONFIG_NET_VENDOR_FARADAY) += faraday/
+ obj-$(CONFIG_NET_VENDOR_FREESCALE) += freescale/
+ obj-$(CONFIG_NET_VENDOR_FUJITSU) += fujitsu/
+diff -ruN a/drivers/video/console/Kconfig b/drivers/video/console/Kconfig
+--- a/drivers/video/console/Kconfig	2026-12-19 16:37:59.662176979 +0000
++++ b/drivers/video/console/Kconfig	2026-12-19 16:37:59.705394841 +0000
+@@ -46,6 +46,12 @@
+ 	  Say Y here if you want the console on the Newport aka XL graphics
+ 	  card of your Indy.  Most people say Y here.
+ 
++config LOWRISC_VGA_CONSOLE
++	bool "lowRISC text display console"
++	depends on VT && RISCV
++	help
++	  The console on lowRISC's text display (fstore2), 120 columns by 45 rows.
++
+ config DUMMY_CONSOLE
+ 	def_bool VT || VGA_CONSOLE || FRAMEBUFFER_CONSOLE
+ 
+diff -ruN a/drivers/video/console/Makefile b/drivers/video/console/Makefile
+--- a/drivers/video/console/Makefile	2026-12-19 16:37:59.669554497 +0000
++++ b/drivers/video/console/Makefile	2026-12-19 16:37:59.670460862 +0000
+@@ -8,3 +8,4 @@
+ obj-$(CONFIG_STI_CONSOLE)         += sticon.o
+ obj-$(CONFIG_VGA_CONSOLE)         += vgacon.o
+ obj-$(CONFIG_MDA_CONSOLE)         += mdacon.o
++obj-$(CONFIG_LOWRISC_VGA_CONSOLE)   += lowrisc_con.o
+diff -ruN a/drivers/video/fbdev/Kconfig b/drivers/video/fbdev/Kconfig
+--- a/drivers/video/fbdev/Kconfig	2026-12-19 16:37:59.677010905 +0000
++++ b/drivers/video/fbdev/Kconfig	2026-12-19 16:37:59.704906650 +0000
+@@ -45,6 +45,13 @@
+ 	  (e.g. an accelerated X server) and that are not frame buffer
+ 	  device-aware may cause unexpected results. If unsure, say N.
+ 
++config FB_LOWRISC
++	bool "lowRISC display frame buffer"
++	depends on FB && RISCV
++	select FB_IOMEM_HELPERS
++	help
++	  The frame buffer of lowRISC's display: 1920 x 1080, 32 bits a pixel, in the main memory.
++
+ config FB_HECUBA
+ 	tristate
+ 	depends on FB
+diff -ruN a/drivers/video/fbdev/Makefile b/drivers/video/fbdev/Makefile
+--- a/drivers/video/fbdev/Makefile	2026-12-19 16:37:59.684967928 +0000
++++ b/drivers/video/fbdev/Makefile	2026-12-19 16:37:59.685833094 +0000
+@@ -126,3 +126,4 @@
+ 
+ # the test framebuffer is last
+ obj-$(CONFIG_FB_VIRTUAL)          += vfb.o
++obj-$(CONFIG_FB_LOWRISC)          += lowrisc_fb.o
