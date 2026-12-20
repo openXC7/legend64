@@ -115,6 +115,7 @@ static double go(const char *what, double limit)
 	while (*f != seq) if (now() - t > limit) die(what);
 	d = now() - t; mb();
 	if (rr(FAULT_INFO)) die(what);
+	if (wp > 16384 - 256) while (wp) put(0x0100);          /* no packet may cross the ring's end: NOPs to it */
 	return d;
 }
 static void fill(uint32_t va, uint32_t n, uint32_t v) { put(0x0543); put(va); put(0); put(n); put(v); }
