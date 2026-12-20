@@ -113,7 +113,11 @@
 		device_type = "memory";
 #ifdef LOWRISC_FB
 		/* (the last 8 MiB are the display's frame buffer, which is not behind the cache: not Linux's) */
+#ifdef LEGEND_GPU
+		reg = <0x0 0x80000000 0x0 0x3f000000>;	/* the last 16 MiB are the screen's two buffers */
+#else
 		reg = <0x0 0x80000000 0x0 0x3f800000>;
+#endif
 #else
 		reg = <0x0 0x80000000 0x0 0x40000000>;	/* 1 GiB */
 #endif

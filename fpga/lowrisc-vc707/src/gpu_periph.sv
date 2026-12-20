@@ -22,7 +22,7 @@ module gpu_periph #(
     // the frame buffer, on the display's port
     output wire          fb_req,
     output wire          fb_we,
-    output wire  [16:0]  fb_addr,
+    output wire  [17:0]  fb_addr,
     output wire  [63:0]  fb_be,
     output wire  [511:0] fb_wdata,
     input  wire          fb_ack,
@@ -66,7 +66,7 @@ module gpu_periph #(
       .CPU_IMEM_INIT(IMEM), .CPU_DMEM_INIT_B0(DMEM_B0), .CPU_DMEM_INIT_B1(DMEM_B1),
       .CPU_DMEM_INIT_B2(DMEM_B2), .CPU_DMEM_INIT_B3(DMEM_B3),
       .CPU_IMEM_WORDS(32768), .CPU_DMEM_WORDS(16384),
-      .EXT_CLIENT(0), .HAS_JTAG(0), .HAS_DISP(0)
+      .EXT_CLIENT(0), .HAS_JTAG(0), .HAS_DISP(0), .HAS_SECONDARY_RING(1)   // (CMD_EXECUTE_COMMANDS: the Linux driver sends everything by it)
   ) u_gpu (
       .clk, .rst_n, .irq(irq_g),
       .mem_ready(1'b1),          // (the monitor has the memory working before anything talks to the GPU)

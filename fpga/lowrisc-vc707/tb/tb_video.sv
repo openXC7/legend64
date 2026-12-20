@@ -22,7 +22,7 @@ module tb;
   logic        req = 0, we = 0;
   logic [11:0] addr = 0;
   logic        fb = 0;
-  logic [19:0] fb_addr = 0;
+  logic [20:0] fb_addr = 0;
   logic [7:0]  be = 0;
   logic [63:0] wdata = 0;
   wire         ack;
@@ -105,7 +105,7 @@ module tb;
     q = rdata; req <= 0;
     do @(posedge clk); while (ack);
   endtask
-  task automatic fbus(input bit w, input [19:0] a, input [7:0] b, input [63:0] d, output [63:0] q);
+  task automatic fbus(input bit w, input [20:0] a, input [7:0] b, input [63:0] d, output [63:0] q);
     @(posedge clk); req <= 1; we <= w; fb_addr <= a; fb <= 1; be <= w ? b : 8'h00; wdata <= d;
     do @(posedge clk); while (!ack);
     q = rdata; req <= 0;
@@ -113,7 +113,7 @@ module tb;
   endtask
   // a whole line (the GPU's way): enables 0 a read
   logic fb_wide = 0; logic [63:0] fb_wbe = 0; logic [511:0] fb_wline = 0; wire [511:0] fb_rline;
-  task automatic lbus(input bit w, input [16:0] a, input [63:0] b, input [511:0] d, output [511:0] l);
+  task automatic lbus(input bit w, input [17:0] a, input [63:0] b, input [511:0] d, output [511:0] l);
     @(posedge clk); req <= 1; we <= w; fb_addr <= {a, 3'd0}; fb <= 1; be <= 8'h5a; wdata <= '1; fb_wide <= 1; fb_wbe <= b; fb_wline <= d;
     do @(posedge clk); while (!ack);
     l = fb_rline; req <= 0;
@@ -136,7 +136,7 @@ module tb;
   int     de_lines = 0, de_in_line = 0, first_de_line = -1, first_de_col = -1, col = 0, line_len = 0, lines = 0, bad_line = 0, ppm = 0;
   bit     measuring = 0, done = 0, vs_q = 0, hs_q = 0, want_frame = 0, gcheck = 0;
   int     g_bad = 0, g_seen = 0, g_first = 0, g_round = 1080;   // (scrolled: the memory's scan line at the top, and the round)
-  logic [23:0] g_spec = 24'hc0ffee;
+  logic [23:0] g_spec = 24'hc0ffee, g_xor = 0;        // (g_xor: the second buffer's picture is the first's with this)
   // (graphics: the pixel at (x, y) was written as gpix(x, y), 24 bits of colour)
   function automatic [23:0] gpix(input int x, input int y); return 24'((x * 32'h010305) ^ (y * 32'h0b0701) ^ (x << 13) ^ (y << 3)); endfunction
   function automatic bit gline(input int y); return y % 8 == 0 || y == 1079 || y == 1; endfunction
@@ -164,8 +164,8 @@ module tb;
           logic [23:0] p;
           int my;
           my = (de_lines + g_first) % g_round;
-          p = my < 1080 && gline(my) ? gpix(de_in_line - 1, my) : 24'd0;
-          if (my == 2 && de_in_line - 1 == 5) p = g_spec;
+          p = my < 1080 && gline(my) ? gpix(de_in_line - 1, my) ^ g_xor : 24'd0;
+          if (g_xor == 0 && my == 2 && de_in_line - 1 == 5) p = g_spec;
           g_seen++;
           if ({hdmi_d[35:28], hdmi_d[23:16], hdmi_d[11:4]} !== p) begin g_bad++; if (g_bad <= 5) $display("@@ video: pixel (%0d, %0d) is %06x, should be %06x", de_in_line - 1, de_lines, {hdmi_d[35:28], hdmi_d[23:16], hdmi_d[11:4]}, p); end
         end
@@ -229,38 +229,38 @@ module tb;
     // the model's is cleared first, by the back door.
     for (int i = 0; i < 131072; i++) ddr.top[i] = '0;
     for (int y = 0; y < 1080; y++) if (gline(y))
-      for (int xw = 0; xw < 960; xw++) fbus(1, 20'(y * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, y), 8'h00, gpix(2 * xw, y)}, q);
+      for (int xw = 0; xw < 960; xw++) fbus(1, 21'(y * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, y), 8'h00, gpix(2 * xw, y)}, q);
     // bytes and halves: one pixel of an empty scan line a byte at a time, read back whole while its bytes are
     // still on their way to the memory; then a doubleword read from the memory itself, from a line written long ago
-    fbus(1, 20'(2 * 960 + 2), 8'h20, 64'h0000_ee00_0000_0000, q);
-    fbus(1, 20'(2 * 960 + 2), 8'h40, 64'h00c0_0000_0000_0000, q);
-    fbus(1, 20'(2 * 960 + 2), 8'h10, 64'h0000_00ff_0000_0000, q);
-    fbus(0, 20'(2 * 960 + 2), 8'h00, 64'h0, q); check("frame buffer doubleword written a byte at a time", q, 64'h00c0_eeff_0000_0000);
-    fbus(1, 20'(2 * 960 + 2), 8'h20, 64'h0000_ff00_0000_0000, q);
-    fbus(1, 20'(2 * 960 + 2), 8'h10, 64'h0000_00ee_0000_0000, q);
-    fbus(0, 20'(2 * 960 + 2), 8'h00, 64'h0, q); check("frame buffer doubleword written over", q, 64'h00c0_ffee_0000_0000);
-    fbus(0, 20'(8 * 960 + 5), 8'h00, 64'h0, q); check("frame buffer doubleword from the memory", q, {8'h00, gpix(11, 8), 8'h00, gpix(10, 8)});
-    fbus(1, 20'(8 * 960 + 5), 8'h04, 64'h0000_0000_00a5_0000, q);       // one byte: the red of (10, 8)
-    fbus(0, 20'(8 * 960 + 5), 8'h00, 64'h0, q);
+    fbus(1, 21'(2 * 960 + 2), 8'h20, 64'h0000_ee00_0000_0000, q);
+    fbus(1, 21'(2 * 960 + 2), 8'h40, 64'h00c0_0000_0000_0000, q);
+    fbus(1, 21'(2 * 960 + 2), 8'h10, 64'h0000_00ff_0000_0000, q);
+    fbus(0, 21'(2 * 960 + 2), 8'h00, 64'h0, q); check("frame buffer doubleword written a byte at a time", q, 64'h00c0_eeff_0000_0000);
+    fbus(1, 21'(2 * 960 + 2), 8'h20, 64'h0000_ff00_0000_0000, q);
+    fbus(1, 21'(2 * 960 + 2), 8'h10, 64'h0000_00ee_0000_0000, q);
+    fbus(0, 21'(2 * 960 + 2), 8'h00, 64'h0, q); check("frame buffer doubleword written over", q, 64'h00c0_ffee_0000_0000);
+    fbus(0, 21'(8 * 960 + 5), 8'h00, 64'h0, q); check("frame buffer doubleword from the memory", q, {8'h00, gpix(11, 8), 8'h00, gpix(10, 8)});
+    fbus(1, 21'(8 * 960 + 5), 8'h04, 64'h0000_0000_00a5_0000, q);       // one byte: the red of (10, 8)
+    fbus(0, 21'(8 * 960 + 5), 8'h00, 64'h0, q);
     check("frame buffer doubleword after a byte written", q, {8'h00, gpix(11, 8), 8'h00, 8'ha5, 16'(gpix(10, 8))});
-    fbus(1, 20'(8 * 960 + 5), 8'h04, {40'h0, 8'(gpix(10, 8) >> 16), 16'h0}, q);
-    fbus(0, 20'(1079 * 960 + 959), 8'h00, 64'h0, q); check("the frame buffer's last pixel", q[55:32], gpix(1919, 1079));
+    fbus(1, 21'(8 * 960 + 5), 8'h04, {40'h0, 8'(gpix(10, 8) >> 16), 16'h0}, q);
+    fbus(0, 21'(1079 * 960 + 959), 8'h00, 64'h0, q); check("the frame buffer's last pixel", q[55:32], gpix(1919, 1079));
     // a copy, as a screen is moved: scan line 1 is made from scan line 8 a doubleword at a time, then put back
-    for (int xw = 0; xw < 960; xw++) begin fbus(0, 20'(8 * 960 + xw), 8'h00, 64'h0, q); fbus(1, 20'(1 * 960 + xw), 8'hff, q, q); end
-    fbus(0, 20'(1 * 960 + 77), 8'h00, 64'h0, q); check("a copied doubleword", q, {8'h00, gpix(155, 8), 8'h00, gpix(154, 8)});
+    for (int xw = 0; xw < 960; xw++) begin fbus(0, 21'(8 * 960 + xw), 8'h00, 64'h0, q); fbus(1, 21'(1 * 960 + xw), 8'hff, q, q); end
+    fbus(0, 21'(1 * 960 + 77), 8'h00, 64'h0, q); check("a copied doubleword", q, {8'h00, gpix(155, 8), 8'h00, gpix(154, 8)});
     // the same a line at a time, from scan line 16, with doublewords and bytes in between
     begin logic [511:0] l; int bad = 0;
-      for (int k = 0; k < 120; k++) begin lbus(0, 17'(16 * 120 + k), '1, '0, l); lbus(1, 17'(120 + k), '1, l, l); end
-      for (int xw = 0; xw < 960; xw++) begin fbus(0, 20'(960 + xw), 8'h00, 64'h0, q); if (q !== {8'h00, gpix(2 * xw + 1, 16), 8'h00, gpix(2 * xw, 16)}) bad++; end
+      for (int k = 0; k < 120; k++) begin lbus(0, 18'(16 * 120 + k), '1, '0, l); lbus(1, 18'(120 + k), '1, l, l); end
+      for (int xw = 0; xw < 960; xw++) begin fbus(0, 21'(960 + xw), 8'h00, 64'h0, q); if (q !== {8'h00, gpix(2 * xw + 1, 16), 8'h00, gpix(2 * xw, 16)}) bad++; end
       check("doublewords wrong of a scan line copied by lines", bad, 0);
-      fbus(1, 20'(960 + 3), 8'h0f, 64'h1111_1111_2222_2222, q);
-      lbus(1, 17'(120), 64'h0000_0000_f000_0001, {16{32'h3333_3333}}, l);
-      lbus(0, 17'(120), '0, '0, l);
+      fbus(1, 21'(960 + 3), 8'h0f, 64'h1111_1111_2222_2222, q);
+      lbus(1, 18'(120), 64'h0000_0000_f000_0001, {16{32'h3333_3333}}, l);
+      lbus(0, 18'(120), '0, '0, l);
       check("a line with both kinds of write: doubleword 3", l[255:192], {32'h3333_3333, 32'h2222_2222});
       check("a line with both kinds of write: its first bytes", l[31:0], {8'h00, 16'(gpix(0, 16) >> 8), 8'h33});
-      fbus(0, 20'(960 + 3), 8'h00, 64'h0, q); check("the same by the doubleword", q, {32'h3333_3333, 32'h2222_2222});
+      fbus(0, 21'(960 + 3), 8'h00, 64'h0, q); check("the same by the doubleword", q, {32'h3333_3333, 32'h2222_2222});
     end
-    for (int xw = 0; xw < 960; xw++) fbus(1, 20'(1 * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, 1), 8'h00, gpix(2 * xw, 1)}, q);
+    for (int xw = 0; xw < 960; xw++) fbus(1, 21'(1 * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, 1), 8'h00, gpix(2 * xw, 1)}, q);
     bus(1, 12'h800, 8'h01, 64'h1, q);            // graphics
     repeat (3) begin done = 0; wait (done); end  // (the first frame after the switch is not yet the picture)
     done = 0; gcheck = 1; first_de_col = -1;
@@ -274,9 +274,9 @@ module tb;
     check("graphics: pixels compared", g_seen, 1920 * 1080);
     check("graphics: pixels of the wrong colour", g_bad, 0);
     // drawn while it is shown: a pixel changed, and seen in a later frame (through the half millisecond)
-    fbus(1, 20'(2 * 960 + 2), 8'hf0, 64'h0012_3456_0000_0000, q);
+    fbus(1, 21'(2 * 960 + 2), 8'hf0, 64'h0012_3456_0000_0000, q);
     done = 0; wait (done); done = 0; wait (done);
-    fbus(0, 20'(2 * 960 + 2), 8'h00, 64'h0, q); check("a pixel drawn while shown", q, 64'h0012_3456_0000_0000);
+    fbus(0, 21'(2 * 960 + 2), 8'h00, 64'h0, q); check("a pixel drawn while shown", q, 64'h0012_3456_0000_0000);
     check("the pixel in the memory", ddr.top[2 * 120][191:160], 32'h0012_3456);
     // scrolled: the memory's scan line 1075 at the top, round at 1080; then round at 1088 (the eight more are black)
     g_spec = 24'h123456;
@@ -289,6 +289,37 @@ module tb;
       check("scrolled: pixels compared", g_seen, 1920 * 1080);
       check("scrolled: pixels of the wrong colour", g_bad, 0);
     end
+    // the second buffer: drawn while the first is shown, which must not change; then shown from a frame's beginning;
+    // and back. (The first is at scan line 0 again, round at 1080.)
+    fbus(1, 21'h0ffffc, 8'hff, {37'd0, 11'd1080, 16'd0}, q);
+    g_first = 0; g_round = 1080;
+    for (int i = 131072; i < 262144; i++) ddr.top[i] = '0;
+    repeat (2) begin done = 0; wait (done); end
+    g_bad = 0; g_seen = 0; done = 0; gcheck = 1;
+    for (int y = 0; y < 1080; y++) if (gline(y)) for (int k = 0; k < 120; k++) begin
+      logic [511:0] l;
+      for (int x = 0; x < 16; x++) l[32*x+:32] = {8'h00, gpix(16 * k + x, y) ^ 24'h5a5a5a};
+      lbus(1, {1'b1, 17'(y * 120 + k)}, '1, l, l);
+      if (done) gcheck = 0;
+    end
+    wait (done); gcheck = 0;
+    check("drawing in the hidden buffer: pixels compared", g_seen, 1920 * 1080);
+    check("drawing in the hidden buffer: pixels of the wrong colour", g_bad, 0);
+    fbus(0, 21'h100000 + 21'(8 * 960 + 5), 8'h00, 64'h0, q); check("a doubleword of the second buffer", q, {8'h00, gpix(11, 8) ^ 24'h5a5a5a, 8'h00, gpix(10, 8) ^ 24'h5a5a5a});
+    fbus(0, 21'(8 * 960 + 5), 8'h00, 64'h0, q); check("the same of the first", q, {8'h00, gpix(11, 8), 8'h00, gpix(10, 8)});
+    fbus(1, 21'h1ffffc, 8'h0f, 64'h1234_5678, q);        // the second buffer has no registers: this is memory
+    fbus(0, 21'h0ffffc, 8'h00, 64'h0, q); check("the scroll register after a write to the second buffer's end", q, {37'd0, 11'd1080, 16'd0});
+    for (int k = 0; k < 2; k++) begin                    // over in the middle of a frame: that frame is still the old one
+      g_bad = 0; g_seen = 0; done = 0; wait (measuring); wait (de_lines == 500); g_bad = 0; g_seen = 0; gcheck = 1;
+      fbus(1, 21'h0ffffc, 8'hff, {32'd0, k == 0, 31'd0}, q);
+      fbus(0, 21'h0ffffc, 8'h00, 64'h0, q); check("the buffer asked for, and the one shown", q[31:30], k == 0 ? 2'b10 : 2'b01);
+      wait (done); gcheck = 0; check("turned over within a frame: pixels of the wrong colour", g_bad, 0);
+      if (g_seen < 1920 * 500) begin errors++; $display("@@ video: only %0d pixels compared", g_seen); end
+      fbus(0, 21'h0ffffc, 8'h00, 64'h0, q); check("the buffer shown", q[31:30], k == 0 ? 2'b11 : 2'b00);
+      g_xor = k == 0 ? 24'h5a5a5a : 24'h0;
+      g_bad = 0; g_seen = 0; done = 0; wait (measuring); gcheck = 1; wait (done); gcheck = 0;
+      check("the other buffer: pixels compared", g_seen, 1920 * 1080); check("the other buffer: pixels of the wrong colour", g_bad, 0);
+    end
     check("the scroll register is not kept in the memory", ddr.top[131071][319:256], 0);
     // a still picture: the frames' sums do not change; then reads and writes kept apart, fewer reads at once
     begin logic [63:0] s0;
@@ -299,7 +330,7 @@ module tb;
         // (drawn all the while, each pixel as what it is already: the lines written are sent to the memory
         // between the picture's reads, which must still be of the picture's own lines)
         g_bad = 0; g_seen = 0; done = 0; gcheck = 1;
-        for (int xw = 0; !done; xw = (xw + 1) % 960) fbus(1, 20'(8 * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, 8), 8'h00, gpix(2 * xw, 8)}, q);
+        for (int xw = 0; !done; xw = (xw + 1) % 960) fbus(1, 21'(8 * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, 8), 8'h00, gpix(2 * xw, 8)}, q);
         gcheck = 0;
         repeat (2) begin done = 0; wait (done); end
         fbus(0, 20'hffffe, 8'h00, 64'h0, q); check("frames whose sum changed, of a still picture", q[63:32] - s0[63:32], 0);

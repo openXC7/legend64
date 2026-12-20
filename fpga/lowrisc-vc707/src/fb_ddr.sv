@@ -21,6 +21,11 @@
 // value is used from the next frame's beginning, so a frame is all of one or of the other. To scroll the text
 // up a row is then to write one number and to clear the row that has come round, not to copy the screen.
 //
+// Two pictures. Bit 20 of `addr' is the second buffer's: as much again, in the 8 MiB of the memory below the
+// first's (which must then be kept from the processor too). Bit 31 of doubleword 4 says which is shown, the
+// scan lines above being its; like them it counts from the next frame's beginning, and bit 30 reads as the
+// one that is shown now: draw in the other, turn bit 31 over, and wait for bit 30 to follow.
+//
 // For finding faults. Doubleword 5 sets how the memory is used: bits 3:0 the reads allowed on their way at once
 // (8 after reset; 0 leaves it), bit 4 `apart' and bits 11:8 `gap' for ddr_share (reads and writes kept from
 // each other: see there). Doubleword 6 reads a sum over all the lines fetched for the last whole frame (low
@@ -48,11 +53,11 @@ module fb_ddr #(
     input  wire         rst,
     input  wire         en,          // an access begins: addr, be and wdata stand until done
     input  wire  [7:0]  be,          // 0: a read
-    input  wire  [19:0] addr,
+    input  wire  [20:0] addr,
     input  wire  [63:0] wdata,
     output reg   [63:0] rdata,
     output reg          done,
-    // or a whole line at once (the GPU): `wide', line addr[19:3], written with the enables wbe (0: a read, then on rline)
+    // or a whole line at once (the GPU): `wide', line addr[20:3], written with the enables wbe (0: a read, then on rline)
     input  wire         wide,
     input  wire  [63:0] wbe,
     input  wire  [511:0] wline,
@@ -80,18 +85,19 @@ module fb_ddr #(
   localparam int unsigned IW  = $clog2(NW);
 
   // ================================================================ the processor's side
-  wire [16:0] b_line   = addr[19:3];
+  wire [17:0] b_line   = addr[20:3];           // (the buffer, and the line of it)
   wire [2:0]  b_off    = addr[2:0];
-  wire        b_status = &addr[19:3];
+  wire        b_status = &addr[19:3] && !addr[20];
   wire        b_wr     = wide ? wbe != 64'h0 : be != 8'h00;
   assign      rline    = r_data;
   reg         pend;
   reg  [NW-1:0] w_valid;
-  reg  [16:0]   w_tag  [NW];
+  reg  [17:0]   w_tag  [NW];
   reg  [63:0]   w_mask [NW];
   reg  [511:0]  w_data [NW];
   reg           r_valid;
-  reg  [16:0]   r_tag;
+  reg  [17:0]   r_tag;
+  reg           show_r, show_l;                // the buffer to be shown; as taken
   reg  [511:0]  r_data;
   reg  [IW-1:0] victim, fl_i;
   reg           fl_cmd_done, fl_wd_done;
@@ -139,7 +145,8 @@ module fb_ddr #(
   assign cmd_valid = br_cmd || sc_want;
   assign cmd_we    = st == S_FLUSH && !fl_cmd_done;
   // (a written line's command once gone, the picture's reads go on while its data is waited for: the address is theirs again)
-  assign cmd_addr  = BASE_LINE + {7'd0, cmd_we ? w_tag[fl_i] : st == S_RCMD ? b_line : sc_line};
+  wire [17:0] c_line = cmd_we ? w_tag[fl_i] : st == S_RCMD ? b_line : {show_l, sc_line};
+  assign cmd_addr  = {BASE_LINE[23:18], BASE_LINE[17] ^ c_line[17], c_line[16:0]};
   assign wd_valid  = st == S_FLUSH && !fl_wd_done;
   assign wd_data   = w_data[fl_i];
   assign wd_we     = w_mask[fl_i];
@@ -158,7 +165,7 @@ module fb_ddr #(
       pend <= 1'b0; w_valid <= '0; r_valid <= 1'b0; victim <= '0; st <= S_IDLE; sweep <= '0; timer <= '0;
       shown <= 0; fill_y <= 0; sc_line <= 0; sc_req <= 0; sc_got <= 0; sc_out <= 0; armed <= 1'b0; restart <= 1'b0;
       n_under <= 0; n_flush <= 0; n_fetch <= 0;
-      yoff_r <= 0; vh_r <= 11'(H); yoff_l <= 0; yoff120 <= 0; mem_y <= 0;
+      show_r <= 1'b0; show_l <= 1'b0; yoff_r <= 0; vh_r <= 11'(H); yoff_l <= 0; yoff120 <= 0; mem_y <= 0;
       c_max <= 4'd8; c_gap <= 0; c_apart <= 1'b0; sum <= 0; sum_last <= 0; n_chg <= 0; sum_ok <= 1'b0;
     end else begin
       // ---- the picture
@@ -185,7 +192,7 @@ module fb_ddr #(
         restart <= 1'b0; armed <= gfx_on;
         if (armed && fill_y == H) begin sum_last <= sum; sum_ok <= 1'b1; if (sum_ok && sum != sum_last) n_chg <= n_chg + 1; end
         else sum_ok <= 1'b0;
-        sum <= 0;
+        sum <= 0; show_l <= show_r;
         shown <= 0; fill_y <= 0; sc_line <= yoff120; mem_y <= yoff_l; sc_req <= 0; sc_got <= 0;
       end
       // ---- the processor's accesses, and the lines sent in between
@@ -197,14 +204,14 @@ module fb_ddr #(
           if (pend) begin
             if (b_status) begin
               rdata <= b_off == 3'd0 ? {32'd0, n_under} : b_off == 3'd1 ? {32'd0, n_fetch} : b_off == 3'd2 ? {32'd0, n_flush} :
-                       b_off == 3'd3 ? {42'd0, fill_y, shown} : b_off == 3'd4 ? {37'd0, vh_r, 5'd0, yoff_r} :
+                       b_off == 3'd3 ? {42'd0, fill_y, shown} : b_off == 3'd4 ? {32'd0, show_r, show_l, 3'd0, vh_r, 5'd0, yoff_r} :
                        b_off == 3'd5 ? {52'd0, c_gap, 3'd0, c_apart, c_max} : b_off == 3'd6 ? {n_chg, sum_last} : 64'h4642_4444_0000_0020;
               if (be != 8'h00 && b_off == 3'd5) begin
                 if (wdata[3:0] != 0) c_max <= wdata[3] ? 4'd8 : wdata[3:0];
                 c_apart <= wdata[4]; c_gap <= wdata[11:8];
               end
               if (be != 8'h00 && b_off == 3'd4) begin
-                yoff_r <= wdata[10:0];
+                yoff_r <= wdata[10:0]; show_r <= wdata[31];
                 if (wdata[26:16] != 0) vh_r <= wdata[26:16];
               end
               done <= 1'b1; pend <= 1'b0;

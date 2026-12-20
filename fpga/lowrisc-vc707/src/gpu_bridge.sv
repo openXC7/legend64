@@ -7,12 +7,12 @@
 //              cache (legend64_soc x_*, its whole-line form): so what the GPU and the processor see is one memory,
 //              which the GPU's Linux driver counts on. The SD card host shares that port and goes first.
 //
-//   screen     what it has for the frame buffer, FB_BASE .. FB_BASE + 8 MiB - 1, to the display's own port
+//   screen     what it has for the frame buffer, FB_BASE .. FB_BASE + 16 MiB - 1 (two buffers), to the display's own port
 //              (video_periph.sv, the way the processor takes), since the display does not see what is in the cache;
 //              gpu_fb_arb below shares that port between the two.
 //
 // The GPU's addresses are the processor's: main memory is BASE .. BASE + 2^MEM_BITS - 1. Anything else, and the last
-// line of the frame buffer's range (the display's registers), is answered with a decode error and goes nowhere. 
+// line of the first buffer (the display's registers), is answered with a decode error and goes nowhere. 
 // One line is moved at a time; a read and a write that both wait take turns.
 `default_nettype none
 module gpu_bridge #(
@@ -69,7 +69,7 @@ module gpu_bridge #(
     // the frame buffer's port: a line, req held until ack, ack until req has gone
     output logic         fb_req,
     output wire          fb_we,
-    output wire  [16:0]  fb_addr,
+    output wire  [17:0]  fb_addr,
     output wire  [63:0]  fb_be,
     output wire  [511:0] fb_wdata,
     input  wire          fb_ack,
@@ -132,7 +132,7 @@ module gpu_bridge #(
   assign m_wready  = !w_v;
   function automatic logic in_mem(input logic [63:0] a); return a[63:MEM_BITS] == BASE[63:MEM_BITS]; endfunction
 
-  function automatic logic in_fb(input logic [63:0] a); return a[63:23] == FB_BASE[63:23] && a[22:6] != '1; endfunction
+  function automatic logic in_fb(input logic [63:0] a); return (a[63:23] == FB_BASE[63:23] && a[22:6] != '1) || a[63:23] == FB_BASE[63:23] + 41'd1; endfunction
 
   typedef enum logic [2:0] {IDLE, RD, RRESP, WR, BRESP} st_e;
   st_e        st;
@@ -142,7 +142,8 @@ module gpu_bridge #(
   wire        g_req   = want && !to_fb;
   wire        fb_end  = fb_req && fb_ack;
   assign fb_we    = st == WR;
-  assign fb_addr  = st == WR ? aw_line[16:0] : ar_line[16:0];
+  wire   [23:0] fb_line = st == WR ? aw_line : ar_line;
+  assign fb_addr  = {fb_line[17] ^ FB_BASE[23], fb_line[16:0]};
   assign fb_be    = w_be;
   assign fb_wdata = w_q;
   wire        g_gnt   = x_gnt && !sd_x_req && g_req;

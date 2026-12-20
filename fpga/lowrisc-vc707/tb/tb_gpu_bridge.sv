@@ -47,16 +47,16 @@ module tb;
   logic [63:0] s_wdata, s_rdata; logic [7:0] s_wstrb;
   // the display's port: a model of the frame buffer, shared by the arbiter with a processor (bytes 0-3 of each doubleword
   // of its first lines are the processor's, 4-7 the GPU's)
-  localparam int FBL = 16;
+  localparam int FBL = 16;       // (lines: the first half of them in the first buffer, the rest at the second's beginning)
   logic [63:0] fbm [FBL*8], fbr [FBL*8];
-  logic gf_req, gf_we, gf_ack, cf_req = 0, cf_we, cf_ack, v_req, v_b, v_ack = 0; logic [16:0] gf_addr; logic [19:0] cf_addr; logic [63:0] gf_be; logic [7:0] cf_be; logic [511:0] gf_wd, v_l; logic [63:0] cf_wd, v_q;
+  logic gf_req, gf_we, gf_ack, cf_req = 0, cf_we, cf_ack, v_req, v_b, v_ack = 0; logic [17:0] gf_addr; logic [19:0] cf_addr; logic [63:0] gf_be; logic [7:0] cf_be; logic [511:0] gf_wd, v_l; logic [63:0] cf_wd, v_q;
   gpu_fb_arb arb (.clk, .rst, .a_req(cf_req), .b_req(gf_req), .a_ack(cf_ack), .b_ack(gf_ack), .req(v_req), .sel_b(v_b), .ack(v_ack));
   initial forever begin
     @(posedge clk);
     if (v_req && !v_ack) begin
-      automatic logic [19:0] a = v_b ? {gf_addr, 3'b000} : cf_addr; automatic logic w = v_b ? gf_we : cf_we;
+      automatic logic [19:0] a = v_b ? {gf_addr[16:0], 3'b000} + (gf_addr[17] ? 20'(FBL*4) : 20'd0) : cf_addr; automatic logic w = v_b ? gf_we : cf_we;
       repeat ($urandom_range(0, 6)) @(posedge clk);
-      if (a >= FBL*8) bad($sformatf("frame buffer doubleword %h", a));
+      if (a >= FBL*8 || (v_b && gf_addr[16:0] >= FBL/2)) bad($sformatf("frame buffer doubleword %h", a));
       else if (v_b) for (int k = 0; k < 8; k++) begin
         if (w) for (int b = 0; b < 8; b++) if (gf_be[8*k+b]) fbm[a+k][8*b+:8] = gf_wd[64*k+8*b+:8];
         v_l[64*k+:64] <= fbm[a+k];
@@ -64,6 +64,7 @@ module tb;
       v_ack <= 1; do @(posedge clk); while (v_req); v_ack <= 0;
     end
   end
+  function automatic logic [63:0] scrn(input int n); return n < FBL/2 ? 64'h4080_0000 + 64*n : 64'h4100_0000 + 64*(n - FBL/2); endfunction
   task automatic cfb(input int a, input logic w);
     @(negedge clk); cf_req = 1; cf_we = w; cf_addr = 20'(a); cf_be = 8'h0f; cf_wd = {$urandom, $urandom};
     if (w) fbr[a][31:0] = cf_wd[31:0];
@@ -107,7 +108,7 @@ module tb;
     if (rid !== id || rresp !== (ok ? 2'b00 : 2'b11)) bad($sformatf("gpu read %h: id %b resp %b", a, rid, rresp));
     if (ok) for (int w = 0; w < 8; w++)
       if (a[31]) chk("gpu", int'(a[12:0]) + 8*w, rd[64*w+:64], mask);
-      else if (rd[64*w+32+:32] !== fbr[a[9:3] + w][63:32]) bad($sformatf("gpu reads %h of the screen at %h, not %h", rd[64*w+32+:32], a + 8*w, fbr[a[9:3] + w][63:32]));
+      else if (rd[64*w+32+:32] !== fbr[(a[24] ? FBL*4 : 0) + a[9:3] + w][63:32]) bad($sformatf("gpu reads %h of the screen at %h, not %h", rd[64*w+32+:32], a + 8*w, fbr[(a[24] ? FBL*4 : 0) + a[9:3] + w][63:32]));
     @(negedge clk); rready = 0;
   endtask
   task automatic gwr(input logic [63:0] a, input logic id, input logic ok);
@@ -127,7 +128,7 @@ module tb;
     if (bid !== id || bresp !== (ok ? 2'b00 : 2'b11)) bad($sformatf("gpu write %h: id %b resp %b", a, bid, bresp));
     if (ok) for (int w = 0; w < 8; w++)
       if (a[31]) put(int'(a[12:0]) + 8*w, dd[64*w+:64], ss[8*w+:8]);
-      else for (int b = 0; b < 8; b++) if (ss[8*w+b]) fbr[a[9:3] + w][8*b+:8] = dd[64*w+8*b+:8];
+      else for (int b = 0; b < 8; b++) if (ss[8*w+b]) fbr[(a[24] ? FBL*4 : 0) + a[9:3] + w][8*b+:8] = dd[64*w+8*b+:8];
     @(negedge clk); bready = 0;
   endtask
 
@@ -165,8 +166,8 @@ module tb;
       // (reads and writes on their own channels at the same time: what a read sees of a write on its way is either
       // value, so the reader keeps to the lines of the other half, and they change over)
       for (int h = 0; h < 8; h++) fork
-        repeat (N/64) begin automatic logic ok = $urandom_range(0, 19) != 0; if ($urandom_range(0, 2) == 0) gwr(64'h8000_1000 + 64*(2*$urandom_range(0, GL/2-1) + (h & 1)), 1'($urandom), 1); gwr(ok && $urandom_range(0, 2) == 0 ? 64'h4080_0000 + 64*(2*$urandom_range(0, FBL/2-1) + (h & 1)) : (ok ? 64'h8000_0000 : $urandom_range(0, 1) ? 64'h40ff_ffc0 : 64'h1_8000_0000) + 64*(ok ? 2*$urandom_range(0, LINES/2-1) + (h & 1) : 0), 1'($urandom), ok); end
-        repeat (N/64) begin automatic logic ok = $urandom_range(0, 19) != 0; if ($urandom_range(0, 2) == 0) grd(64'h8000_1000 + 64*(2*$urandom_range(0, GL/2-1) + (~h & 1)), 1'($urandom), 1, 8'hff); grd(ok && $urandom_range(0, 2) == 0 ? 64'h4080_0000 + 64*(2*$urandom_range(0, FBL/2-1) + (~h & 1)) : (ok ? 64'h8000_0000 : $urandom_range(0, 1) ? 64'hc000_0000 : 64'h2_8000_0000) + 64*(2*$urandom_range(0, LINES/2-1) + (~h & 1)), 1'($urandom), ok, GPU); end
+        repeat (N/64) begin automatic logic ok = $urandom_range(0, 19) != 0; if ($urandom_range(0, 2) == 0) gwr(64'h8000_1000 + 64*(2*$urandom_range(0, GL/2-1) + (h & 1)), 1'($urandom), 1); gwr(ok && $urandom_range(0, 2) == 0 ? scrn(2*$urandom_range(0, FBL/2-1) + (h & 1)) : (ok ? 64'h8000_0000 : $urandom_range(0, 1) ? 64'h40ff_ffc0 : 64'h1_8000_0000) + 64*(ok ? 2*$urandom_range(0, LINES/2-1) + (h & 1) : 0), 1'($urandom), ok); end
+        repeat (N/64) begin automatic logic ok = $urandom_range(0, 19) != 0; if ($urandom_range(0, 2) == 0) grd(64'h8000_1000 + 64*(2*$urandom_range(0, GL/2-1) + (~h & 1)), 1'($urandom), 1, 8'hff); grd(ok && $urandom_range(0, 2) == 0 ? scrn(2*$urandom_range(0, FBL/2-1) + (~h & 1)) : (ok ? 64'h8000_0000 : $urandom_range(0, 1) ? 64'hc000_0000 : 64'h2_8000_0000) + 64*(2*$urandom_range(0, LINES/2-1) + (~h & 1)), 1'($urandom), ok, GPU); end
       join
       begin
         logic [31:0] m [64];

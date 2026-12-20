@@ -39,7 +39,7 @@ module tb;
       .sd_x_req(1'b0), .sd_x_we(1'b0), .sd_x_addr('0), .sd_x_wdata('0), .sd_x_be('0), .sd_x_gnt(), .sd_x_rvalid(),
       .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_wide, .x_wline, .x_wbe, .x_rline);
   // the display's port: 64 KiB of frame buffer
-  logic fb_req, fb_we, fb_ack = 0; logic [16:0] fb_addr; logic [63:0] fb_be; logic [511:0] fb_wdata, fb_rdata; logic [63:0] scr [8192]; int fb_n = 0;
+  logic fb_req, fb_we, fb_ack = 0; logic [17:0] fb_addr; logic [63:0] fb_be; logic [511:0] fb_wdata, fb_rdata; logic [63:0] scr [8192]; int fb_n = 0;
   always @(posedge clk) begin
     fb_ack <= fb_req;
     if (fb_req && !fb_ack) begin
@@ -140,6 +140,11 @@ module tb;
     end
     for (int k = 0; k < 256; k++) begin mr(COPY + 'h4000 + 4*k, q); if (q !== 32'h00FF_8040) begin errors++; if (errors < 12) $display("ERROR from screen word %0d is %h", k, q); end end
     $display("%0d accesses to the screen", fb_n);
+    // the same from a command buffer, as the Linux driver sends it (CMD_EXECUTE_COMMANDS): a fill and a barrier
+    mw('h4E000, 32'h0543); mw('h4E004, COPY + 'h5000); mw('h4E008, 0); mw('h4E00C, 1024); mw('h4E010, 32'hBEEF_0032);
+    mw('h4E014, 32'h0431); mw('h4E018, 32'h20); mw('h4E01C, 32'h1e); mw('h4E020, 32'h5d);
+    put(32'h0432); put('h4E000); put(0); put(9); go("a command buffer");
+    for (int k = 0; k < 256; k++) begin mr(COPY + 'h5000 + 4*k, q); if (q !== 32'hBEEF_0032) begin errors++; if (errors < 12) $display("ERROR the command buffer's word %0d is %h", k, q); end end
     stop = 1; repeat (200) @(posedge clk);
     for (int k = -16; k < W + 16; k++) begin
       mr(AREA + 4*k, q); if (q !== (k >= 0 && k < W ? 32'hC0DE_1234 : pat(k)))        begin errors++; if (errors < 12) $display("ERROR fill word %0d is %h", k, q); end

@@ -32,7 +32,7 @@ module video_periph #(
     input  wire         we,
     input  wire  [11:0] addr,        // doubleword index
     input  wire         fb,          // the access is to the frame buffer, at
-    input  wire  [19:0] fb_addr,     // this doubleword
+    input  wire  [20:0] fb_addr,     // this doubleword (bit 20: of the second buffer)
     input  wire  [7:0]  be,
     input  wire  [63:0] wdata,
     output reg          ack,

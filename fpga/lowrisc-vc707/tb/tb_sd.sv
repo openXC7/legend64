@@ -78,7 +78,7 @@ module tb #(
   wire [63:0]  wide_q   = vid_sel ? vid_q : sd_q;
   video_periph #(.PIX_HZ(148_500_000)) u_video (
       .clk, .rst, .pclk(pclk), .prst(prst), .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
-      .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[20:1]),
+      .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr({1'b0, dcsr_addr_w[20:1]}),
       .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vid_ack), .rdata(vid_q),
       .m_cmd_valid(v_cmd_valid), .m_cmd_we(v_cmd_we), .m_cmd_addr(v_cmd_addr), .m_cmd_ready(v_cmd_ready),
       .m_wd_valid(v_wd_valid), .m_wd_data(v_wd_data), .m_wd_we(v_wd_we), .m_wd_ready(v_wd_ready),

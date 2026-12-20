@@ -159,10 +159,10 @@ module chip_top #(
   // port's address is steady from before its request until after the answer, and a new request waits for
   // every acknowledge to have gone.
   wire         soc_dcsr_req, dcsr_we, dcsr_ack;
-  wire [21:0]  dcsr_addr_w;                     // 16 MiB of register port: the first 64 KiB as before,
-  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer in the second half (0x4080_0000, 8 MiB)
-  wire         dcsr_low  = dcsr_addr_w[21:14] == 8'd0;
-  wire         fb_sel    = VIDEO && dcsr_addr_w[21];
+  wire [22:0]  dcsr_addr_w;                     // 32 MiB of register port: the first 64 KiB as before,
+  wire [13:0]  dcsr_addr = dcsr_addr_w[13:0];   // the frame buffer's two buffers in the middle (0x4080_0000 and 0x4100_0000, 8 MiB each)
+  wire         dcsr_low  = dcsr_addr_w[22:14] == 9'd0;
+  wire         fb_sel    = VIDEO && (dcsr_addr_w[22] ^ dcsr_addr_w[21]);
   // the display's turns at the memory controller's native port (the frame buffer is in the main memory)
   wire         v_cmd_valid, v_cmd_we, v_cmd_ready, v_wd_valid, v_wd_ready, v_rd_valid;
   wire [23:0]  v_cmd_addr;
@@ -180,7 +180,7 @@ module chip_top #(
   // still clears the old frame buffer would be writing the DDR3 controller's set-up.
   wire         dcsr_req  = soc_dcsr_req && dcsr_low && !sd_sel && !vid_sel;
   // the GPU's 128 KiB of registers at 0x4010_0000 (gpu_periph.sv)
-  wire         gpu_sel   = GPU && dcsr_addr_w[21:15] == 7'b0001000;
+  wire         gpu_sel   = GPU && dcsr_addr_w[22:15] == 8'b00001000;
   wire         dcsr_none = soc_dcsr_req && !dcsr_low && !fb_sel && !gpu_sel;
   reg          none_ack  = 1'b0;
 
@@ -385,7 +385,7 @@ module chip_top #(
   wire         vid_ack;
   wire         cpu_vid = soc_dcsr_req && vid_sel;
   wire         vp_req, vp_gpu, vp_ack, gfb_req, gfb_we, gfb_ack;
-  wire [16:0]  gfb_addr;
+  wire [17:0]  gfb_addr;
   wire [511:0] gfb_wdata, vid_line, x_wline, x_rline;
   wire [63:0]  gfb_be, x_wbe;
   wire         x_wide;
@@ -415,7 +415,7 @@ module chip_top #(
     assign sd_x_gnt = x_gnt; assign sd_x_rvalid = x_rvalid;
     assign x_wide = 1'b0; assign x_wline = 512'h0; assign x_wbe = 64'h0;
     assign vp_req = cpu_vid; assign vp_gpu = 1'b0; assign vid_ack = vp_ack;
-    assign gfb_req = 1'b0; assign gfb_we = 1'b0; assign gfb_addr = 17'h0; assign gfb_be = 64'h0; assign gfb_wdata = 512'h0; assign gfb_ack = 1'b0;
+    assign gfb_req = 1'b0; assign gfb_we = 1'b0; assign gfb_addr = 18'h0; assign gfb_be = 64'h0; assign gfb_wdata = 512'h0; assign gfb_ack = 1'b0;
   end endgenerate
   // ---- the text display: lowRISC's fstore2 (video_periph.sv) on the ADV7511. Its address is fstore2's: the
   // text below, the registers and the font above. Its pixel clock is its own: 148.5 MHz (1920 x 1080 at 60 Hz)
@@ -449,7 +449,7 @@ module chip_top #(
     video_periph #(.PIX_HZ(SYNC_CLK ? PIX_HZ : CLK_HZ)) u_video (
         .clk(clk_sys), .rst(rst_sys), .pclk(pix_clk), .prst(pix_rst),
         .req(vp_req), .we(vp_gpu ? gfb_we : dcsr_we),
-        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(vp_gpu || fb_sel), .fb_addr(vp_gpu ? {gfb_addr, 3'b000} : dcsr_addr_w[20:1]),
+        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(vp_gpu || fb_sel), .fb_addr(vp_gpu ? {gfb_addr, 3'b000} : {dcsr_addr_w[22], dcsr_addr_w[20:1]}),
         .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vp_ack), .rdata(vid_q),
         .fb_wide(vp_gpu), .fb_wbe(gfb_be), .fb_wline(gfb_wdata), .fb_rline(vid_line),
         .m_cmd_valid(v_cmd_valid), .m_cmd_we(v_cmd_we), .m_cmd_addr(v_cmd_addr), .m_cmd_ready(v_cmd_ready),
@@ -469,7 +469,7 @@ module chip_top #(
   assign HDMI_SPDIF = 1'b0;
   wire         wide_sel = sd_sel || vid_sel || gpu_sel;
   wire [63:0]  wide_q   = gpu_sel ? gpu_q : vid_sel ? vid_q : sd_q;
-  legend64_soc #(.DCSR_AW(24), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
+  legend64_soc #(.DCSR_AW(25), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
                 .LATE_ALU(LATE_ALU), .LINKED_MEM(LINKED_MEM), .RVV(RVV)
