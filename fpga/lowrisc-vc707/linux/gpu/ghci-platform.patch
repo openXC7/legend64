@@ -1,6 +1,5 @@
-diff -ru a/ghci_drv.c b/ghci_drv.c
---- a/ghci_drv.c	2026-12-20 14:26:29.864636316 +0000
-+++ b/ghci_drv.c	2026-12-20 14:26:29.903449293 +0000
+--- a/ghci_drv.c
++++ b/ghci_drv.c
 @@ -5,16 +5,14 @@
   */
  
@@ -158,10 +157,17 @@ diff -ru a/ghci_drv.c b/ghci_drv.c
  
  /*
   * The source is under the Zlib license (see each file's SPDX line), which
-diff -ru a/ghci_drv.h b/ghci_drv.h
---- a/ghci_drv.h	2026-12-20 14:26:29.864691291 +0000
-+++ b/ghci_drv.h	2026-12-20 14:26:29.902769679 +0000
-@@ -20,7 +20,7 @@
+--- a/ghci_drv.h
++++ b/ghci_drv.h
+@@ -13,6 +13,7 @@
+ #ifndef GHCI_DRV_H
+ #define GHCI_DRV_H
+ 
++#include <linux/maple_tree.h>
+ #include <linux/debugfs.h>
+ #include <linux/dma-fence.h>
+ #include <linux/hrtimer.h>
+@@ -20,7 +21,7 @@
  #include <linux/kref.h>
  #include <linux/list.h>
  #include <linux/mutex.h>
@@ -170,7 +176,7 @@ diff -ru a/ghci_drv.h b/ghci_drv.h
  #include <linux/rbtree.h>
  #include <linux/spinlock.h>
  #include <linux/wait.h>
-@@ -82,7 +82,7 @@
+@@ -82,7 +83,7 @@
  
  struct ghci_device {
  	struct drm_device drm;
@@ -179,9 +185,40 @@ diff -ru a/ghci_drv.h b/ghci_drv.h
  	void __iomem *mmio;
  
  	/* From the register window, before the ring runs. */
-diff -ru a/ghci_hw.c b/ghci_hw.c
---- a/ghci_hw.c	2026-12-20 14:26:29.864806572 +0000
-+++ b/ghci_hw.c	2026-12-20 14:35:29.223946075 +0000
+@@ -207,6 +208,7 @@
+ 	struct drm_sched_entity entity;
+ 	u64 init_pt_pa;
+ 	u32 init_pt_bytes;
++	struct maple_tree mapped;	/* the pages the GPU's tables map; ring_lock */
+ };
+ 
+ struct ghci_bo {
+@@ -227,10 +229,14 @@
+ 	return container_of(to_drm_gem_shmem_obj(obj), struct ghci_bo, base);
+ }
+ 
++/* Without CAP_SECONDARY_RING the packets themselves go into the ring. */
++#define ghci_has_secondary(gdev) \
++	(!!(ghci_caps_word(gdev, GHCI_CAP_WORD_DEVICE_CAPS) & GHCI_DEV_CAP_SECONDARY_RING))
++
+ struct ghci_submit_chunk {
+ 	u64 addr;
+ 	u32 dwords;
+-	u32 *kbuf;		/* flat mode kernel copy */
++	u32 *kbuf;		/* the kernel's copy: flat mode, or no CMD_EXECUTE_COMMANDS */
+ };
+ 
+ struct ghci_vm_map_seg {
+@@ -357,6 +363,7 @@
+ void ghci_vm_bind_commit(struct ghci_vm *vm,
+ 			 const struct drm_ghci_vm_bind_op *ops, u32 num_ops,
+ 			 struct ghci_job *job);
++int ghci_vm_read(struct ghci_vm *vm, u64 va, void *buf, u64 bytes);
+ int ghci_vm_emit_bind_locked(struct ghci_device *gdev, struct ghci_job *job);
+ int ghci_pt_alloc_session(struct ghci_device *gdev, u32 session_id, bool is_root,
+ 			  u32 bytes, u32 align, u64 *pa_out);
+--- a/ghci_hw.c
++++ b/ghci_hw.c
 @@ -156,27 +156,53 @@
  
  	gdev->dma_bits = bits;
@@ -286,9 +323,8 @@ diff -ru a/ghci_hw.c b/ghci_hw.c
  		return DRM_GHCI_PROTECTION_IOMMU;
  
  	return DRM_GHCI_PROTECTION_NONE;
-diff -ru a/ghci_ioctl.c b/ghci_ioctl.c
---- a/ghci_ioctl.c	2026-12-20 14:26:29.864870741 +0000
-+++ b/ghci_ioctl.c	2026-12-20 14:26:29.903317110 +0000
+--- a/ghci_ioctl.c
++++ b/ghci_ioctl.c
 @@ -121,8 +121,8 @@
  						DRM_GHCI_ADDRESS_MMU :
  						DRM_GHCI_ADDRESS_FLAT,
@@ -300,10 +336,40 @@ diff -ru a/ghci_ioctl.c b/ghci_ioctl.c
  			.flags = (gdev->polled ? 0 : DRM_GHCI_DEV_INFO_IRQ) |
  				 (gdev->has_display ?
  					  DRM_GHCI_DEV_INFO_DISPLAY : 0),
-diff -ru a/ghci_sched.c b/ghci_sched.c
---- a/ghci_sched.c	2026-12-20 14:26:29.864998893 +0000
-+++ b/ghci_sched.c	2026-12-20 14:27:17.165766325 +0000
-@@ -173,7 +173,7 @@
+@@ -716,6 +716,18 @@
+ 			    in[i].addr < gdev->va_start ||
+ 			    end > gdev->va_end)
+ 				return -EINVAL;
++			if (!ghci_has_secondary(gdev)) {
++				chunks[i].kbuf = kvmalloc(byte_len, GFP_KERNEL);
++				if (!chunks[i].kbuf)
++					return -ENOMEM;
++				ret = ghci_vm_read(job->vm, in[i].addr,
++						   chunks[i].kbuf, byte_len);
++				if (!ret)
++					ret = ghci_validate_flat_packets(gdev,
++							chunks[i].kbuf, in[i].dwords);
++				if (ret)
++					return ret;
++			}
+ 		} else {
+ 			u32 *kbuf = kvmalloc_array(in[i].dwords, sizeof(u32),
+ 						   GFP_KERNEL);
+--- a/ghci_sched.c
++++ b/ghci_sched.c
+@@ -92,6 +92,11 @@
+ 				job->chunks[i].dwords,
+ 			};
+ 
++			if (job->chunks[i].kbuf) {
++				ret = ghci_ring_emit_locked(gdev, job->chunks[i].kbuf,
++							    job->chunks[i].dwords);
++				continue;
++			}
+ 			ret = ghci_ring_emit_locked(gdev, p, ARRAY_SIZE(p));
+ 		}
+ 	} else {
+@@ -173,7 +178,7 @@
  
  	ghci_vm_put(offending_vm);
  
@@ -312,7 +378,7 @@ diff -ru a/ghci_sched.c b/ghci_sched.c
  	mutex_unlock(&gdev->reset_lock);
  }
  
-@@ -189,11 +189,11 @@
+@@ -189,11 +194,11 @@
  	ghci_fence_process(gdev);
  	if (sched_job->s_fence->parent &&
  	    dma_fence_is_signaled(sched_job->s_fence->parent))
@@ -326,7 +392,7 @@ diff -ru a/ghci_sched.c b/ghci_sched.c
  					  DRM_GPU_SCHED_STAT_ENODEV;
  }
  
-@@ -424,8 +424,8 @@
+@@ -424,8 +429,8 @@
  	int ret;
  
  	INIT_WORK(&gdev->fault_work, ghci_fault_work_fn);
@@ -337,10 +403,18 @@ diff -ru a/ghci_sched.c b/ghci_sched.c
  
  	gdev->submit_wq = alloc_ordered_workqueue("ghci_sched", 0);
  	if (!gdev->submit_wq)
-diff -ru a/ghci_vm.c b/ghci_vm.c
---- a/ghci_vm.c	2026-12-20 14:26:29.865055210 +0000
-+++ b/ghci_vm.c	2026-12-20 14:26:29.903171840 +0000
-@@ -210,7 +210,7 @@
+--- a/ghci_vm.c
++++ b/ghci_vm.c
+@@ -24,6 +24,8 @@
+ #include <drm/drm_managed.h>
+ #include <drm/drm_print.h>
+ 
++#include <linux/maple_tree.h>
++
+ #include "ghci_drv.h"
+ 
+ #define GHCI_VM_OPEN_WAIT_MS	2000u
+@@ -210,7 +212,7 @@
  	} else {
  		dma_addr_t dma = 0;
  
@@ -349,7 +423,7 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  					      GFP_KERNEL);
  		if (!blk->cpu) {
  			for (i = 0; i < num_pages; i++)
-@@ -261,7 +261,7 @@
+@@ -261,7 +263,7 @@
  					drm_mm_remove_node(&blk->mm_node);
  				mutex_unlock(&gdev->pt_lock);
  				if (!blk->is_vram && blk->cpu)
@@ -358,7 +432,7 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  							  blk->total_bytes,
  							  blk->cpu,
  							  blk->base_pa);
-@@ -311,7 +311,7 @@
+@@ -311,7 +313,7 @@
  			if (blk->is_vram)
  				drm_mm_remove_node(&blk->mm_node);
  			else if (blk->cpu)
@@ -367,7 +441,7 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  						  blk->total_bytes,
  						  blk->cpu, blk->base_pa);
  			kfree(blk);
-@@ -334,7 +334,7 @@
+@@ -334,7 +336,7 @@
  			if (blk->is_vram)
  				drm_mm_remove_node(&blk->mm_node);
  			else if (blk->cpu)
@@ -376,7 +450,48 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  						  blk->total_bytes,
  						  blk->cpu, blk->base_pa);
  			kfree(blk);
-@@ -1068,7 +1068,7 @@
+@@ -490,6 +492,7 @@
+ 	}
+ 
+ 	mutex_destroy(&vm->lock);
++	mtree_destroy(&vm->mapped);
+ 	kfree(vm);
+ }
+ 
+@@ -515,6 +518,8 @@
+ 	int ret;
+ 
+ 	vm = kzalloc(sizeof(*vm), GFP_KERNEL);
++	if (vm)
++		mt_init(&vm->mapped);
+ 	if (!vm) {
+ 		*err_out = -ENOMEM;
+ 		return NULL;
+@@ -531,6 +536,7 @@
+ 				    &sched, 1, NULL);
+ 	if (ret) {
+ 		mutex_destroy(&vm->lock);
++		mtree_destroy(&vm->mapped);
+ 		kfree(vm);
+ 		*err_out = ret;
+ 		return NULL;
+@@ -546,6 +552,7 @@
+ 			mutex_unlock(&gdev->session_lock);
+ 			drm_sched_entity_destroy(&vm->entity);
+ 			mutex_destroy(&vm->lock);
++			mtree_destroy(&vm->mapped);
+ 			kfree(vm);
+ 			*err_out = -ENOSPC;
+ 			return NULL;
+@@ -562,6 +569,7 @@
+ 			mutex_unlock(&gdev->session_lock);
+ 			drm_sched_entity_destroy(&vm->entity);
+ 			mutex_destroy(&vm->lock);
++			mtree_destroy(&vm->mapped);
+ 			kfree(vm);
+ 			*err_out = ret;
+ 			return NULL;
+@@ -1068,7 +1076,7 @@
  
  			if (req_bytes <= buf_bytes)
  				req_bytes = buf_bytes * 2;
@@ -385,7 +500,7 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  						     req_bytes, &new_dma,
  						     GFP_KERNEL);
  			mutex_lock(&gdev->ring_lock);
-@@ -1077,7 +1077,7 @@
+@@ -1077,7 +1085,7 @@
  				break;
  			}
  			if (temp_buf)
@@ -394,7 +509,7 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  						  comp_buf, comp_dma);
  			comp_buf = new_buf;
  			comp_dma = new_dma;
-@@ -1093,7 +1093,7 @@
+@@ -1093,7 +1101,7 @@
  	}
  
  	if (temp_buf)
@@ -403,9 +518,143 @@ diff -ru a/ghci_vm.c b/ghci_vm.c
  				  comp_dma);
  	return ret;
  }
-diff -ru a/Kbuild b/Kbuild
---- a/Kbuild	2026-12-20 14:26:29.864299995 +0000
-+++ b/Kbuild	2026-12-20 14:26:29.903516720 +0000
+@@ -1219,6 +1227,85 @@
+ 	return 0;
+ }
+ 
++/*
++ * The firmware's VM_UNMAP reads whole tables again for each page of its range:
++ * a range of 2 MiB takes longer than the watchdog allows. So it is asked only
++ * for what is mapped, and for at most GHCI_UNMAP_CHUNK at a time.
++ */
++#define GHCI_UNMAP_CHUNK	(64ull * 4096)
++
++static int ghci_vm_note_map(struct ghci_vm *vm, u64 va, u64 size)
++{
++	return mtree_store_range(&vm->mapped, va >> 12, (va + size - 1) >> 12,
++				 xa_mk_value(1), GFP_KERNEL);
++}
++
++static int ghci_vm_unmap_mapped(struct ghci_device *gdev, struct ghci_vm *vm,
++				u64 va, u64 size)
++{
++	unsigned long first = va >> 12, last = (va + size - 1) >> 12;
++
++	if (!ghci_has_walker(gdev))
++		return ghci_emit_vm_unmap_range(gdev, vm->session_id, va, size);
++
++	while (first <= last) {
++		MA_STATE(mas, &vm->mapped, first, first);
++		unsigned long from, to;
++		void *e;
++		int ret;
++
++		mas_lock(&mas);
++		e = mas_find(&mas, last);
++		from = max(mas.index, first);
++		to = min(mas.last, last);
++		mas_unlock(&mas);
++		if (!e)
++			break;
++		to = min(to, from + (unsigned long)(GHCI_UNMAP_CHUNK >> 12) - 1);
++
++		ret = ghci_emit_vm_unmap_range(gdev, vm->session_id,
++					       (u64)from << 12,
++					       (u64)(to - from + 1) << 12);
++		if (ret)
++			return ret;
++		ret = mtree_store_range(&vm->mapped, from, to, NULL, GFP_KERNEL);
++		if (ret)
++			return ret;
++		first = to + 1;
++	}
++	return 0;
++}
++
++/* Copies what is at a GPU address of the VM now, through its mappings. */
++int ghci_vm_read(struct ghci_vm *vm, u64 va, void *buf, u64 bytes)
++{
++	int ret = 0;
++
++	mutex_lock(&vm->lock);
++	while (bytes) {
++		struct ghci_vma *vma = ghci_vma_find_overlap(&vm->vma_root, va, 1);
++		struct iosys_map map;
++		u64 n, off;
++
++		if (!vma) {
++			ret = -EFAULT;
++			break;
++		}
++		off = va - vma->va;
++		n = min(bytes, vma->size - off);
++		ret = drm_gem_vmap(vma->obj, &map);
++		if (ret)
++			break;
++		iosys_map_memcpy_from(buf, &map, vma->bo_offset + off, n);
++		drm_gem_vunmap(vma->obj, &map);
++		buf += n;
++		va += n;
++		bytes -= n;
++	}
++	mutex_unlock(&vm->lock);
++	return ret;
++}
++
+ int ghci_vm_emit_bind_locked(struct ghci_device *gdev, struct ghci_job *job)
+ {
+ 	struct ghci_vm *vm = job->vm;
+@@ -1232,10 +1319,11 @@
+ 
+ 		if (op->op == DRM_GHCI_VM_BIND_OP_MAP) {
+ 			if (ghci_has_walker(gdev)) {
+-				ret = ghci_emit_vm_unmap_range(gdev,
+-							       vm->session_id,
+-							       op->va,
+-							       op->size);
++				ret = ghci_vm_unmap_mapped(gdev, vm, op->va,
++							   op->size);
++				if (ret)
++					return ret;
++				ret = ghci_vm_note_map(vm, op->va, op->size);
+ 				if (ret)
+ 					return ret;
+ 			}
+@@ -1243,8 +1331,7 @@
+ 						    op->vm_flags, op->segs,
+ 						    op->num_segs);
+ 		} else {
+-			ret = ghci_emit_vm_unmap_range(gdev, vm->session_id,
+-						       op->va, op->size);
++			ret = ghci_vm_unmap_mapped(gdev, vm, op->va, op->size);
+ 		}
+ 
+ 		if (ret)
+@@ -1288,6 +1375,7 @@
+ 			continue;
+ 		}
+ 
++		mtree_destroy(&vm->mapped);	/* the tables are new */
+ 		mutex_lock(&vm->lock);
+ 		for (node = rb_first(&vm->vma_root); node; node = rb_next(node)) {
+ 			struct ghci_vma *vma = rb_entry(node, struct ghci_vma,
+@@ -1302,9 +1390,11 @@
+ 				break;
+ 
+ 			mutex_lock(&gdev->ring_lock);
+-			ret = ghci_emit_vm_map_segs(gdev, vm->session_id,
+-						    vma->vm_flags, segs,
+-						    num_segs);
++			ret = ghci_vm_note_map(vm, vma->va, vma->size);
++			if (!ret)
++				ret = ghci_emit_vm_map_segs(gdev, vm->session_id,
++							    vma->vm_flags, segs,
++							    num_segs);
+ 			mutex_unlock(&gdev->ring_lock);
+ 			kfree(segs);
+ 			if (ret)
+--- a/Kbuild
++++ b/Kbuild
 @@ -11,7 +11,7 @@
  # (make dkms-source copies them there).
  #

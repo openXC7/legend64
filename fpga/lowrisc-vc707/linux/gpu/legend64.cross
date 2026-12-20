@@ -1,0 +1,23 @@
+[binaries]
+c = 'riscv64-linux-gnu-gcc'
+cpp = 'riscv64-linux-gnu-g++'
+ar = 'riscv64-linux-gnu-ar'
+strip = 'riscv64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '/srv/nfs/fable64'
+pkg_config_libdir = '/srv/nfs/fable64/usr/lib/riscv64-linux-gnu/pkgconfig:/srv/nfs/fable64/usr/share/pkgconfig'
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['--sysroot=/srv/nfs/fable64', '-march=rv64gc']
+cpp_args = ['--sysroot=/srv/nfs/fable64', '-march=rv64gc']
+c_link_args = ['--sysroot=/srv/nfs/fable64', '-static-libgcc']
+cpp_link_args = ['--sysroot=/srv/nfs/fable64', '-static-libgcc', '-static-libstdc++']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'riscv64'
+cpu = 'riscv64'
+endian = 'little'

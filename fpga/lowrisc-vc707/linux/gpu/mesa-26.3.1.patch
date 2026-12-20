@@ -1,0 +1,30 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -973,7 +973,8 @@
+    caps->fragment_shader_texture_lod = true;
+    caps->fragment_shader_derivatives = true;
+ 
+-   caps->blend_equation_separate =
++   /* colorBlendOp and alphaBlendOp are separate in all of Vulkan: independentBlend is about the attachments */
++   caps->blend_equation_separate = true;
+    caps->indep_blend_enable =
+    caps->indep_blend_func = screen->info.feats.features.independentBlend;
+ 
+--- a/src/ghci/vulkan/ghcivk_cmd_buffer.c
++++ b/src/ghci/vulkan/ghcivk_cmd_buffer.c
+@@ -909,12 +909,11 @@
+ {
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
+-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) &&
+-       dyn->vp.viewport_count > 0) {
++   /* The count is the pipeline's with vkCmdSetViewport/Scissor: here it may be 0. */
++   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS)) {
+       ghcivk_emit_viewport(cmd, &dyn->vp.viewports[0]);
+    }
+-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) &&
+-       dyn->vp.scissor_count > 0) {
++   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS)) {
+       ghcivk_emit_scissor(cmd, &dyn->vp.scissors[0]);
+    }
+    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS)) {
