@@ -383,7 +383,8 @@ module chip_top #(
   // the display's port: the processor's, and with a GPU also its way to the frame buffer
   wire [63:0]  vid_q;
   wire         vid_ack;
-  wire         cpu_vid = soc_dcsr_req && vid_sel, vp_req, vp_gpu, vp_ack, gfb_req, gfb_we, gfb_ack;
+  wire         cpu_vid = soc_dcsr_req && vid_sel;
+  wire         vp_req, vp_gpu, vp_ack, gfb_req, gfb_we, gfb_ack;
   wire [19:0]  gfb_addr;
   wire [63:0]  gfb_wdata;
   wire [7:0]   gfb_be;
