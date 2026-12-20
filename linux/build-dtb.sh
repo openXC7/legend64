@@ -12,6 +12,7 @@
 #   SD=lowrisc-sdhci                         the same slot through the SD Host Controller standard's registers (bitstream 00003020 on)
 #   VIDEO=lowrisc                            lowRISC's text display on HDMI (the lowrisc-chip VC707 system)
 #   VIDEO=lowrisc-fb                         its graphics instead: a 1024 x 768 frame buffer of 256 colours
+#   GPU=1                                    the Lumiere GPU (a bitstream that has it: fpga/lowrisc-vc707, LEGEND_GPU)
 #   PHY=1                                    the Ethernet PHY on the MAC's MDIO (a bitstream that has it)
 #   SD_HZ=12500000                           with SD=1: the card's fastest clock, default 25000000
 #   RVV=1                                    the core has the vector extension ("v" in the ISA strings)
@@ -32,6 +33,7 @@ if [ "${SD:-0}" = 1 ]; then CPP="$CPP -DLEGEND_SD"; elif [ "${SD:-0}" = lowrisc 
 [ "${ZB:-0}" = 1 ] && CPP="$CPP -DZB"
 [ "${VIDEO:-0}" = lowrisc ] && CPP="$CPP -DLOWRISC_VIDEO"
 [ "${VIDEO:-0}" = lowrisc-fb ] && CPP="$CPP -DLOWRISC_FB"
+[ "${GPU:-0}" = 1 ] && CPP="$CPP -DLEGEND_GPU"
 [ "${SD:-0}" != 0 ] && [ -n "${SD_HZ:-}" ] && CPP="$CPP -DLEGEND_SD_HZ=$SD_HZ"
 mkdir -p "$here/out"
 

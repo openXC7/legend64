@@ -251,6 +251,17 @@
 		};
 
 #endif
+#ifdef LEGEND_GPU
+		/* The Lumiere GPU (fpga/lowrisc-vc707/src/gpu_periph.sv): its registers, and its memory traffic through
+		 * the processor's cache */
+		gpu@40100000 {
+			compatible = "awemorris,ghci-1.0";
+			reg = <0x0 0x40100000 0x0 0x20000>;
+			interrupt-parent = <&plic>;
+			interrupts = <3>;
+		};
+#endif
+
 #ifdef LOWRISC_FB
 		/*
 		 * The same display's graphics (lowrisc_fb.c there): a frame buffer of 1920 x 1080 pixels of 32

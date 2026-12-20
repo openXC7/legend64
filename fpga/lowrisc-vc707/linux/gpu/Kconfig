@@ -1,0 +1,9 @@
+config DRM_GHCI
+	tristate "Lumiere GPU (GHCI 1.0) as a device of the system-on-chip"
+	depends on DRM && OF && MMU && HAS_DMA
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_EXEC
+	select DRM_SCHED
+	help
+	  The Lumiere GPU (ATG1) on legend64: "awemorris,ghci-1.0" in the
+	  device tree.
