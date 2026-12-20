@@ -93,8 +93,23 @@ if {[info exists ::env(LEGEND_PIX)] && [llength $::env(LEGEND_PIX)] == 4} {
 proc envor {n d} {if {[info exists ::env($n)]} {return $::env($n)}; return $d}
 if {[envor LEGEND_BM 0] eq "none"} {lappend bmdef -verilog_define LEGEND_NO_BITMANIP}
 foreach g [envor LEGEND_GENERICS ""] {lappend bmdef -generic $g}
+# LEGEND_GPU=gfx or compute (or a directory with an atg_config.vh in it): with the Lumiere GPU (src/gpu_periph.sv) in that
+# form, from the checkout LEGEND_LUMIERE (see README for the version)
+set gpu_inc {}
+if {[envor LEGEND_GPU 0] ne "0"} {
+    set gcfg $::env(LEGEND_GPU); if {![file exists $gcfg/atg_config.vh]} {set gcfg $brd/gpu/$gcfg}
+    set lum [envor LEGEND_LUMIERE $brd/build/lumiere/src]
+    if {![file exists $gcfg/atg_config.vh] || ![file exists $lum/rtl/gpu/top/atg_top.v]} {error "LEGEND_GPU: no $gcfg/atg_config.vh or no GPU in $lum"}
+    foreach f [lsort [exec find $lum/rtl -name *.v]] {
+        if {![string match */rtl/bsp/generic/* $f] && ![string match */rtl/bsp/pcie/* $f]} {read_verilog $f}
+    }
+    read_verilog -sv [list $brd/src/gpu_periph.sv $brd/src/gpu_bridge.sv]
+    # (this form's settings first: the checkout may have a header of its own from its own build)
+    set gpu_inc [list $gcfg $lum/include]
+    lappend bmdef -verilog_define LEGEND_GPU -generic GPU_FW=$lum/fw/cp/images/atg1-cp-kc705
+}
 set margin [envor LEGEND_MARGIN 0]
-synth_design {*}$bmdef {*}[envor LEGEND_SYNTH ""] -top chip_top -include_dirs [concat $core_inc [list $brd/src]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
+synth_design {*}$bmdef {*}[envor LEGEND_SYNTH ""] -top chip_top -include_dirs [concat $core_inc $gpu_inc [list $brd/src]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
     -generic LITEDRAM=1'b$litedram -generic SYS_DIV=$sys_div -generic CLK_HZ=$clk_hz -generic BUILD_ID=32'h$build_id \
     -generic BOOT_HEX=$boothex -generic DUAL_ISSUE=$dual -generic RVV=1'b$rvv -generic SDCARD=1'b$sdcard -generic CACHE_LINES_LOG2=$cache_log2 -generic TLB_ENTRIES=$tlb_entries -generic TX_IFG=$tx_ifg -generic SYNC_CLK=1'b$sync
 write_checkpoint -force $out/synth.dcp

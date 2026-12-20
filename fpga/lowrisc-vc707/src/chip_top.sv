@@ -70,6 +70,12 @@ module chip_top #(
     parameter bit          LINKED_MEM       = 1'b1,  // with DUAL_ISSUE: see legend64
     parameter bit          SDCARD           = 1'b1,  // the SD card slot (sd_periph.sv); 0: its pins are left alone
     parameter bit          VIDEO            = 1'b1,  // the text display on HDMI (video_periph.sv); 0: its pins are idle
+`ifdef LEGEND_GPU
+    parameter bit          GPU              = 1'b1,  // the Lumiere GPU (gpu_periph.sv)
+    parameter              GPU_FW           = "",    // its firmware: the images' path up to .imem.hex, .dmem.b0.hex ...
+`else
+    parameter bit          GPU              = 1'b0,
+`endif
     // The HDMI pixel clock, from an MMCM of its own on the board's 200 MHz: 200 / PIX_DIVCLK * PIX_MULT / PIX_DIV,
     // which PIX_HZ must say (148.5 MHz as it stands: 1920 x 1080 at 60 Hz). It has nothing to do with the
     // system clock or the memory's; the display's timing registers are the software's to set for it.
@@ -173,7 +179,9 @@ module chip_top #(
   // passed on, it would be an access of a controller register (the address's low bits), and a kernel that
   // still clears the old frame buffer would be writing the DDR3 controller's set-up.
   wire         dcsr_req  = soc_dcsr_req && dcsr_low && !sd_sel && !vid_sel;
-  wire         dcsr_none = soc_dcsr_req && !dcsr_low && !fb_sel;
+  // the GPU's 128 KiB of registers at 0x4010_0000 (gpu_periph.sv)
+  wire         gpu_sel   = GPU && dcsr_addr_w[21:15] == 7'b0001000;
+  wire         dcsr_none = soc_dcsr_req && !dcsr_low && !fb_sel && !gpu_sel;
   reg          none_ack  = 1'b0;
 
   generate if (!LITEDRAM) begin : g_mig
@@ -365,6 +373,31 @@ module chip_top #(
     assign sdio_clk = 1'b0;
   end endgenerate
   always @(posedge clk_sys) none_ack <= dcsr_none;
+  // ---- the GPU, if the build has it: interrupt PLIC source 3, its memory traffic on the device port after the SD
+  // card host's
+  wire         gpu_ack, gpu_irq, x_req, x_we, x_gnt, x_rvalid;
+  wire [29:0]  x_addr;
+  wire [63:0]  x_wdata, x_rdata, gpu_q;
+  wire [7:0]   x_be;
+  assign sd_x_rdata = x_rdata;
+`ifdef LEGEND_GPU
+  generate if (GPU) begin : g_gpu
+    gpu_periph #(.CLK_HZ(CLK_HZ), .IMEM({GPU_FW, ".imem.hex"}), .DMEM_B0({GPU_FW, ".dmem.b0.hex"}), .DMEM_B1({GPU_FW, ".dmem.b1.hex"}),
+                 .DMEM_B2({GPU_FW, ".dmem.b2.hex"}), .DMEM_B3({GPU_FW, ".dmem.b3.hex"})) u_gpu (
+        .clk(clk_sys), .rst(rst_sys),
+        .req(soc_dcsr_req && gpu_sel), .we(dcsr_we), .addr(dcsr_addr_w[14:0]), .be(dcsr_be), .wdata(dcsr_wdata64),
+        .ack(gpu_ack), .rdata(gpu_q), .irq(gpu_irq),
+        .sd_x_req, .sd_x_we, .sd_x_addr, .sd_x_wdata, .sd_x_be, .sd_x_gnt, .sd_x_rvalid,
+        .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_rdata);
+  end else
+`else
+  generate
+`endif
+  begin : g_nogpu
+    assign gpu_ack = 1'b0; assign gpu_q = 64'h0; assign gpu_irq = 1'b0;
+    assign x_req = sd_x_req; assign x_we = sd_x_we; assign x_addr = sd_x_addr; assign x_wdata = sd_x_wdata; assign x_be = sd_x_be;
+    assign sd_x_gnt = x_gnt; assign sd_x_rvalid = x_rvalid;
+  end endgenerate
   // ---- the text display: lowRISC's fstore2 (video_periph.sv) on the ADV7511. Its address is fstore2's: the
   // text below, the registers and the font above. Its pixel clock is its own: 148.5 MHz (1920 x 1080 at 60 Hz)
   // from an MMCM on the board's 200 MHz clock (200 / 10 * 37.125 / 5), so the picture is the same whatever the
@@ -416,8 +449,8 @@ module chip_top #(
     assign IIC_SCL_MAIN = 1'bz; assign IIC_SDA_MAIN = 1'bz; assign IIC_MUX_RESET_B = 1'b1;
   end endgenerate
   assign HDMI_SPDIF = 1'b0;
-  wire         wide_sel = sd_sel || vid_sel;
-  wire [63:0]  wide_q   = vid_sel ? vid_q : sd_q;
+  wire         wide_sel = sd_sel || vid_sel || gpu_sel;
+  wire [63:0]  wide_q   = gpu_sel ? gpu_q : vid_sel ? vid_q : sd_q;
   legend64_soc #(.DCSR_AW(24), .CLK_HZ(CLK_HZ), .BUILD_ID(BUILD_ID), .BOOT_HEX(BOOT_HEX),
                 .CACHE_LINES_LOG2(CACHE_LINES_LOG2), .TLB_ENTRIES(TLB_ENTRIES),
                 .UART_WAIT_MEASURED(1'b1), .MEM_SYNC(SYNC_CLK), .DUAL_ISSUE(DUAL_ISSUE),
@@ -433,11 +466,10 @@ module chip_top #(
       .clk_meas_hz,
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,
       .dcsr_req(soc_dcsr_req), .dcsr_we, .dcsr_addr(dcsr_addr_w), .dcsr_wdata,
-      .dcsr_ack(dcsr_ack || sd_ack || vid_ack || none_ack), .dcsr_rdata(wide_sel ? wide_q[31:0] : dcsr_none ? 32'h0 : dcsr_rdata),
+      .dcsr_ack(dcsr_ack || sd_ack || vid_ack || gpu_ack || none_ack), .dcsr_rdata(wide_sel ? wide_q[31:0] : dcsr_none ? 32'h0 : dcsr_rdata),
       .dcsr_be, .dcsr_wdata64, .dcsr_wide(wide_sel), .dcsr_rdata_hi(wide_q[63:32]),
-      .ext_irq(1'b0), .ext_irq2(sd_irq),
-      .x_req(sd_x_req), .x_we(sd_x_we), .x_addr(sd_x_addr), .x_wdata(sd_x_wdata), .x_be(sd_x_be),
-      .x_gnt(sd_x_gnt), .x_rvalid(sd_x_rvalid), .x_rdata(sd_x_rdata),
+      .ext_irq(gpu_irq), .ext_irq2(sd_irq),
+      .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_rdata,
       .uart_tx(UART_TX), .uart_rx(UART_RX), .led(soc_led), .dip(GPIO_DIP_SW), .btn(GPIO_SW),
       .mac_clk(eth_rx_clk), .mac_rst(eth_rx_rst), .mac_tx_clk(eth_tx_clk), .mac_tx_rst(eth_tx_rst), .tx_pcs_frames,
       .rx_tdata, .rx_tvalid, .rx_tlast, .rx_tuser, .tx_tdata, .tx_tvalid, .tx_tlast, .tx_tready,

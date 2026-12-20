@@ -378,3 +378,28 @@ steps may end short of 100 MHz. At 95 MHz the first two steps were enough, with 
 to spare.
 
 On the board (by JTAG, Debian over NFS): CoreMark 330 a second, 344 with Zba, Zbb, Zbs, Zbc and Zicond (280 and 291 at 85 MHz).
+
+## The GPU (branch `lumiere-gpu`, not tried on the board)
+
+`LEGEND_GPU=compute` or `gfx` in `make bitstream`'s environment puts the Lumiere GPU (ATG1,
+https://github.com/awemorris/lumiere-gpu, zlib licence) beside the core. Its sources are not here: `LEGEND_LUMIERE` is a
+checkout of it (default `build/lumiere/src`), and the version used is `8fc44338a34a23af5c723222feb85fbed680aa04` of 20 December
+2026. Its author does not clear it of patents and leaves the risk of making it in hardware with whoever does. Without
+`LEGEND_GPU` nothing of it is built.
+
+| | |
+|---|---|
+| `src/gpu_periph.sv` | the GPU as a device: registers, memory, one interrupt; no display and no memory of its own |
+| `src/gpu_bridge.sv` | its register slave on the register port, and its memory master on the device port into the cache |
+| `gpu/compute`, `gpu/gfx` | its settings (`atg_config.vh`): the project's two minimal forms for an FPGA, with the changes below |
+| `tb/build_gpu.sh` | the simulations: the bridge on the real cache with random traffic, and the GPU itself behind it |
+
+Its registers are 128 KiB at `0x4010_0000`, its interrupt is PLIC source 3, and its memory traffic goes through the cache after
+the Ethernet MAC's and the SD host's, a 64-byte line at a time in doublewords. So the processor and the GPU see one memory, as
+its Linux driver expects; the price is the port's speed. An address outside the main memory is answered with a decode error.
+
+Found on the way: the GPU's own second-level cache must be off (`CFG_MC_L2_CACHE_KB` 0): with the 4 KiB of the project's
+compute form, the fence in memory was never written. Its firmware takes some 470,000 clock cycles to start. The compute form has the
+fill and copy unit (`CFG_HAS_BLT` 1) here, which the project's has not. In simulation that form starts its firmware, opens
+a session with page tables, fills and copies a buffer through them and raises its interrupt. No shader has been run. Its Linux
+driver is for PCI only and would need a platform binding.
