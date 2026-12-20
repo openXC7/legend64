@@ -1,8 +1,8 @@
 // See LICENSE for license details.
 // gpu_periph: the Lumiere GPU (atg_top, https://github.com/awemorris/lumiere-gpu, zlib licence; not part of this
 // repository, see README) as a device of the legend64 system: 128 KiB of registers on the register port, its memory
-// traffic through the cache (gpu_bridge.sv), one interrupt. It draws into main memory only: no memory and no display
-// of its own. Which blocks it has comes from the atg_config.vh found on the include path.
+// traffic through the cache (gpu_bridge.sv), one interrupt. It draws into main memory and the display's frame
+// buffer: no memory and no display of its own. Which blocks it has comes from the atg_config.vh found on the include path.
 `default_nettype none
 module gpu_periph #(
     parameter IMEM = "", parameter DMEM_B0 = "", parameter DMEM_B1 = "", parameter DMEM_B2 = "", parameter DMEM_B3 = "",  // its firmware
@@ -19,6 +19,14 @@ module gpu_periph #(
     output wire          ack,
     output wire  [63:0]  rdata,
     output logic         irq,
+    // the frame buffer, on the display's port
+    output wire          fb_req,
+    output wire          fb_we,
+    output wire  [19:0]  fb_addr,
+    output wire  [7:0]   fb_be,
+    output wire  [63:0]  fb_wdata,
+    input  wire          fb_ack,
+    input  wire  [63:0]  fb_rdata,
     input  wire          sd_x_req,
     input  wire          sd_x_we,
     input  wire  [29:0]  sd_x_addr,

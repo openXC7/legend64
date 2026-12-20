@@ -380,6 +380,13 @@ module chip_top #(
   wire [63:0]  x_wdata, x_rdata, gpu_q;
   wire [7:0]   x_be;
   assign sd_x_rdata = x_rdata;
+  // the display's port: the processor's, and with a GPU also its way to the frame buffer
+  wire [63:0]  vid_q;
+  wire         vid_ack;
+  wire         cpu_vid = soc_dcsr_req && vid_sel, vp_req, vp_gpu, vp_ack, gfb_req, gfb_we, gfb_ack;
+  wire [19:0]  gfb_addr;
+  wire [63:0]  gfb_wdata;
+  wire [7:0]   gfb_be;
 `ifdef LEGEND_GPU
   generate if (GPU) begin : g_gpu
     gpu_periph #(.CLK_HZ(CLK_HZ), .IMEM({GPU_FW, ".imem.hex"}), .DMEM_B0({GPU_FW, ".dmem.b0.hex"}), .DMEM_B1({GPU_FW, ".dmem.b1.hex"}),
@@ -387,8 +394,15 @@ module chip_top #(
         .clk(clk_sys), .rst(rst_sys),
         .req(soc_dcsr_req && gpu_sel), .we(dcsr_we), .addr(dcsr_addr_w[14:0]), .be(dcsr_be), .wdata(dcsr_wdata64),
         .ack(gpu_ack), .rdata(gpu_q), .irq(gpu_irq),
+        .fb_req(gfb_req), .fb_we(gfb_we), .fb_addr(gfb_addr), .fb_be(gfb_be), .fb_wdata(gfb_wdata), .fb_ack(gfb_ack), .fb_rdata(vid_q),
         .sd_x_req, .sd_x_we, .sd_x_addr, .sd_x_wdata, .sd_x_be, .sd_x_gnt, .sd_x_rvalid,
         .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_rdata);
+    if (VIDEO) begin : g_fb
+      gpu_fb_arb u_arb (.clk(clk_sys), .rst(rst_sys), .a_req(cpu_vid), .a_ack(vid_ack), .b_req(gfb_req), .b_ack(gfb_ack),
+                        .req(vp_req), .sel_b(vp_gpu), .ack(vp_ack));
+    end else begin : g_nofb                // no display: what is drawn on it goes nowhere
+      assign vp_req = 1'b0; assign vp_gpu = 1'b0; assign vid_ack = 1'b0; assign gfb_ack = gfb_req;
+    end
   end else
 `else
   generate
@@ -397,14 +411,14 @@ module chip_top #(
     assign gpu_ack = 1'b0; assign gpu_q = 64'h0; assign gpu_irq = 1'b0;
     assign x_req = sd_x_req; assign x_we = sd_x_we; assign x_addr = sd_x_addr; assign x_wdata = sd_x_wdata; assign x_be = sd_x_be;
     assign sd_x_gnt = x_gnt; assign sd_x_rvalid = x_rvalid;
+    assign vp_req = cpu_vid; assign vp_gpu = 1'b0; assign vid_ack = vp_ack;
+    assign gfb_req = 1'b0; assign gfb_we = 1'b0; assign gfb_addr = 20'h0; assign gfb_be = 8'h0; assign gfb_wdata = 64'h0; assign gfb_ack = 1'b0;
   end endgenerate
   // ---- the text display: lowRISC's fstore2 (video_periph.sv) on the ADV7511. Its address is fstore2's: the
   // text below, the registers and the font above. Its pixel clock is its own: 148.5 MHz (1920 x 1080 at 60 Hz)
   // from an MMCM on the board's 200 MHz clock (200 / 10 * 37.125 / 5), so the picture is the same whatever the
   // system clock. (Without that clock on a buffer -- a build that is not SYNC_CLK -- the pixel clock is the
   // system clock, and the display's registers want numbers for it.)
-  wire [63:0]  vid_q;
-  wire         vid_ack;
   wire         pix_clk, pix_rst;
   generate if (VIDEO && SYNC_CLK) begin : g_pix
     wire pix_u, pix_fb, pix_locked;
@@ -431,9 +445,9 @@ module chip_top #(
     wire scl_t, sda_t, sda_i;
     video_periph #(.PIX_HZ(SYNC_CLK ? PIX_HZ : CLK_HZ)) u_video (
         .clk(clk_sys), .rst(rst_sys), .pclk(pix_clk), .prst(pix_rst),
-        .req(soc_dcsr_req && vid_sel), .we(dcsr_we),
-        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(fb_sel), .fb_addr(dcsr_addr_w[20:1]),
-        .be(dcsr_be), .wdata(dcsr_wdata64), .ack(vid_ack), .rdata(vid_q),
+        .req(vp_req), .we(vp_gpu ? gfb_we : dcsr_we),
+        .addr({dcsr_addr[13], dcsr_addr[13] ? dcsr_addr[10] : dcsr_addr[11], dcsr_addr[10:1]}), .fb(vp_gpu || fb_sel), .fb_addr(vp_gpu ? gfb_addr : dcsr_addr_w[20:1]),
+        .be(vp_gpu ? gfb_be : dcsr_be), .wdata(vp_gpu ? gfb_wdata : dcsr_wdata64), .ack(vp_ack), .rdata(vid_q),
         .m_cmd_valid(v_cmd_valid), .m_cmd_we(v_cmd_we), .m_cmd_addr(v_cmd_addr), .m_cmd_ready(v_cmd_ready),
         .m_wd_valid(v_wd_valid), .m_wd_data(v_wd_data), .m_wd_we(v_wd_we), .m_wd_ready(v_wd_ready),
         .m_rd_valid(v_rd_valid), .m_rd_data(v_rd_data), .m_cfg(v_cfg),
@@ -444,7 +458,7 @@ module chip_top #(
     assign IIC_MUX_RESET_B = 1'b1;
   end else begin : g_novideo
     assign v_cmd_valid = 1'b0; assign v_cmd_we = 1'b0; assign v_cmd_addr = 24'h0; assign v_wd_valid = 1'b0; assign v_wd_data = 512'h0; assign v_wd_we = 64'h0; assign v_cfg = 8'h0;
-    assign vid_ack = 1'b0; assign vid_q = 64'h0;
+    assign vp_ack = 1'b0; assign vid_q = 64'h0;
     assign HDMI_D = 36'h0; assign HDMI_CLK = 1'b0; assign HDMI_DE = 1'b0; assign HDMI_HSYNC = 1'b0; assign HDMI_VSYNC = 1'b0;
     assign IIC_SCL_MAIN = 1'bz; assign IIC_SDA_MAIN = 1'bz; assign IIC_MUX_RESET_B = 1'b1;
   end endgenerate

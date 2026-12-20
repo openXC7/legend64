@@ -396,10 +396,13 @@ checkout of it (default `build/lumiere/src`), and the version used is `8fc44338a
 
 Its registers are 128 KiB at `0x4010_0000`, its interrupt is PLIC source 3, and its memory traffic goes through the cache after
 the Ethernet MAC's and the SD host's, a 64-byte line at a time in doublewords. So the processor and the GPU see one memory, as
-its Linux driver expects; the price is the port's speed. An address outside the main memory is answered with a decode error.
+its Linux driver expects; the price is the port's speed. The frame buffer (`0x4080_0000`) it reaches as the processor does, by the
+display's port, which the two share (`gpu_fb_arb`): the display does not see what is in the cache. Any other address, and the
+display's registers at the end of the frame buffer, is answered with a decode error.
 
 Found on the way: the GPU's own second-level cache must be off (`CFG_MC_L2_CACHE_KB` 0): with the 4 KiB of the project's
 compute form, the fence in memory was never written. Its firmware takes some 470,000 clock cycles to start. The compute form has the
 fill and copy unit (`CFG_HAS_BLT` 1) here, which the project's has not. In simulation that form starts its firmware, opens
-a session with page tables, fills and copies a buffer through them and raises its interrupt. No shader has been run. Its Linux
+a session with page tables, fills and copies a buffer through them, in memory and on the screen, and raises its interrupt. The
+graphics form has done the same in memory, its firmware doing the fills and copies. No shader has been run. Its Linux
 driver is for PCI only and would need a platform binding.

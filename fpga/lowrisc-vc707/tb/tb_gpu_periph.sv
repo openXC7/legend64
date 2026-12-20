@@ -35,9 +35,19 @@ module tb;
   end
   logic rq = 0, rwe, rack, irq; logic [14:0] raddr; logic [7:0] rbe; logic [63:0] rwd, rrd;
   gpu_periph #(.IMEM({FW, ".imem.hex"}), .DMEM_B0({FW, ".dmem.b0.hex"}), .DMEM_B1({FW, ".dmem.b1.hex"}), .DMEM_B2({FW, ".dmem.b2.hex"}), .DMEM_B3({FW, ".dmem.b3.hex"})) dut (
-      .clk, .rst, .req(rq), .we(rwe), .addr(raddr), .be(rbe), .wdata(rwd), .ack(rack), .rdata(rrd), .irq,
+      .clk, .rst, .req(rq), .we(rwe), .addr(raddr), .be(rbe), .wdata(rwd), .ack(rack), .rdata(rrd), .irq, .fb_req, .fb_we, .fb_addr, .fb_be, .fb_wdata, .fb_ack, .fb_rdata,
       .sd_x_req(1'b0), .sd_x_we(1'b0), .sd_x_addr('0), .sd_x_wdata('0), .sd_x_be('0), .sd_x_gnt(), .sd_x_rvalid(),
       .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_rdata);
+  // the display's port: 64 KiB of frame buffer
+  logic fb_req, fb_we, fb_ack = 0; logic [19:0] fb_addr; logic [7:0] fb_be; logic [63:0] fb_wdata, fb_rdata; logic [63:0] scr [8192]; int fb_n = 0;
+  always @(posedge clk) begin
+    fb_ack <= fb_req;
+    if (fb_req && !fb_ack) begin
+      fb_n++; if (fb_addr >= 8192) outside++;
+      if (fb_we) for (int b = 0; b < 8; b++) if (fb_be[b]) scr[fb_addr[12:0]][8*b+:8] <= fb_wdata[8*b+:8];
+      fb_rdata <= scr[fb_addr[12:0]];
+    end
+  end
   int gpu_rd = 0, gpu_wr = 0, outside = 0;
   always @(posedge clk) if (x_req && x_gnt) begin if (x_we) gpu_wr++; else gpu_rd++; if (x_addr >> AB != 0) outside++; end
 
@@ -78,6 +88,10 @@ module tb;
     put(32'h1010); put(1); put(3); put(0); put('h10000); put(0); put(B + 'h10000); put(0); put('h40000); put(0);   // VM_MAP
     put(B + 'h72000); put(0); put('h2000); put(0); put(B + 'h74000); put(0);
   endtask
+  task automatic map_screen();  // 8_0000-8_FFFF: the first 64 KiB of the frame buffer
+    put(32'h1010); put(1); put(3); put(0); put('h80000); put(0); put(32'h4080_0000); put(0); put('h10000); put(0);
+    put(B + 'h76000); put(0); put('h2000); put(0); put(B + 'h78000); put(0);
+  endtask
   task automatic fill(input int dst, bytes, input logic [31:0] v); put(32'h0543); put(dst); put(0); put(bytes); put(v); endtask
   task automatic copy(input int src, dst, bytes); put(32'h0840); put(src); put(0); put(dst); put(0); put(bytes); put(0); put(0); endtask
   task automatic go(input string n);
@@ -114,6 +128,18 @@ module tb;
     mr('h74000, q); if (q !== 0) begin errors++; $display("ERROR the mapping's status is %h", q); end
     fill(AREA, 4*W, 32'hC0DE_1234); go("fill");
     copy(AREA, COPY, 4*W); go("copy");
+    for (int k = 0; k < 8192; k++) scr[k] = 64'h1111_1111_2222_2222;
+    map_screen(); go("map the screen");
+    mr('h78000, q); if (q !== 0) begin errors++; $display("ERROR the screen mapping's status is %h", q); end
+    fill('h80004, 4096, 32'h00FF_8040); go("fill on the screen");
+    copy('h80004, 'h88010, 4096); go("copy on the screen");
+    copy('h80004, COPY + 'h4000, 1024); go("screen to memory");
+    for (int k = 0; k < 16384; k++) begin
+      automatic logic [31:0] got = scr[k/2][32*(k%2)+:32], w = (k >= 1 && k < 1025) || (k >= 8196 && k < 9220) ? 32'h00FF_8040 : k%2 ? 32'h1111_1111 : 32'h2222_2222;
+      if (got !== w) begin errors++; if (errors < 12) $display("ERROR screen word %0d is %h", k, got); end
+    end
+    for (int k = 0; k < 256; k++) begin mr(COPY + 'h4000 + 4*k, q); if (q !== 32'h00FF_8040) begin errors++; if (errors < 12) $display("ERROR from screen word %0d is %h", k, q); end end
+    $display("%0d accesses to the screen", fb_n);
     stop = 1; repeat (200) @(posedge clk);
     for (int k = -16; k < W + 16; k++) begin
       mr(AREA + 4*k, q); if (q !== (k >= 0 && k < W ? 32'hC0DE_1234 : pat(k)))        begin errors++; if (errors < 12) $display("ERROR fill word %0d is %h", k, q); end
