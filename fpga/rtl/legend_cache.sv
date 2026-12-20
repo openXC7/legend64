@@ -15,6 +15,9 @@
 // granted depends on registers and on the device's request, never on the core's request, which
 // arrives late in the cycle: the core's grant must not wait for it.
 //
+// The device port can also move a whole line at once (e_wide: e_wline with its 64 byte enables e_wbe, or a read
+// answered on e_rline), for a device that works in lines. A line it writes completely is not fetched first.
+//
 // Memory side: a two-phase request/acknowledge handshake carrying a whole line, for a memory
 // in another clock domain. Each request is a change of level of mem_req and each answer a
 // change of level of mem_ack, so a transaction crosses the domains once each way and the next
@@ -73,6 +76,10 @@ module legend_cache #(
     output logic        e_gnt,
     output logic        e_rvalid,
     output logic [63:0] e_rdata,
+    input  logic        e_wide = 1'b0,
+    input  logic [511:0] e_wline = '0,
+    input  logic [63:0] e_wbe = '0,
+    output logic [511:0] e_rline,
 
     output logic        mem_req,
     output logic        mem_we,
@@ -100,6 +107,9 @@ module legend_cache #(
   logic [63:0]          d_pwd;
   logic [7:0]           d_pbe;
   logic                 d2_pend, d2_pwe, d_anywr;
+  logic                 d_pwide, d_pfull, fill_full;   // a whole line's access; one that writes all of it; the line in hand is for such
+  logic [511:0]         d_pwline;
+  logic [63:0]          d_pwbe;
   logic [5:0]           d2_poff;
   logic [63:0]          d2_pwd;
   logic [7:0]           d2_pbe;
@@ -137,6 +147,7 @@ module legend_cache #(
   assign d_rvalid  = state == S_RUN && d_hit && (!d_pwe || (d2_pend && !d2_pwe)) && !d_psrc;
   assign e_rvalid  = state == S_RUN && d_hit && !d_pwe && d_psrc;
   assign e_rdata   = d_rdata;
+  assign e_rline   = b_line;
   assign i_rdata  = I_WIDE ? 64'(a_line >> {i_pa[5:1], 4'b0}) : {32'b0, a_line[{i_pa[5:2], 5'b0}+:32]};
   assign d_rdata  = b_line[{d_pa[5:3], 6'b0}+:64];
   assign d2_rdata = D_LINK ? b_line[{d2_poff[5:3], 6'b0}+:64] : 64'h0;
@@ -183,15 +194,16 @@ module legend_cache #(
             for (int b = 0; b < 8; b++)
               if (d2_pbe[b]) b_wline[{d2_poff[5:3], 3'(b), 3'b0}+:8] = d2_pwd[8*b+:8];
           end
+          if (d_pwide) begin b_we = d_pwbe; b_wline = d_pwline; end
           t_we  = 2'b11;
         end else if (!slot_free) b_idx = idx(d_pa);
       end
       S_FILL: begin
         b_idx   = idx(fill_addr);
         b_we    = '1;
-        b_wline = mem_rdata;
+        b_wline = fill_full ? d_pwline : mem_rdata;
         t_we    = 2'b11;
-        t_wd    = {2'b10, 14'(tag(fill_addr))};
+        t_wd    = {1'b1, fill_full, 14'(tag(fill_addr))};
       end
       S_REPLAY: begin
         a_idx = idx(i_pa);
@@ -213,7 +225,7 @@ module legend_cache #(
       // the pending requests' details and the line being replaced: loaded before they are used
       i_pa <= '0; d_pa <= '0; d_psrc <= 1'b0; d_pwe <= 1'b0; d_pwd <= '0; d_pbe <= '0;
       d2_pend <= 1'b0; d2_pwe <= 1'b0; d2_poff <= '0; d2_pwd <= '0; d2_pbe <= '0;
-      fill_addr <= '0; v_tag <= '0;
+      fill_addr <= '0; v_tag <= '0; d_pwide <= 1'b0; d_pfull <= 1'b0; fill_full <= 1'b0;
     end else begin
       unique case (state)
         S_RUN: begin
@@ -223,11 +235,13 @@ module legend_cache #(
           if (slot_free && (d_req || e_req)) begin
             d_pend <= 1'b1; d_psrc <= take_e; d_pa <= s_addr;
             d_pwe <= take_e ? e_we : d_we; d_pwd <= take_e ? e_wdata : d_wdata; d_pbe <= take_e ? e_be : d_be;
+            d_pwide <= take_e && e_wide; d_pfull <= take_e && e_wide && e_we && (&e_wbe);
             d2_pend <= D_LINK && !take_e && d_req && d2_req;
             d2_pwe <= d2_we; d2_poff <= d2_off; d2_pwd <= d2_wdata; d2_pbe <= d2_be;
           end
           // the device goes first unless it has just been served while the core waited
           if (slot_free) prefer_e <= !(take_e && d_req);
+          fill_full <= d_miss && d_pfull;
           if (d_miss)      begin fill_addr <= d_pa; state <= S_VREAD; end
           else if (i_miss) begin fill_addr <= i_pa; state <= S_VREAD; end
         end
@@ -235,10 +249,10 @@ module legend_cache #(
         S_VREAD:  state <= S_VLATCH;
         S_VLATCH: begin
           v_tag  <= b_tag;
-          state  <= (b_tag[15] && b_tag[14]) ? S_WB : S_RD;
-          mem_req <= !mem_req;
+          state  <= (b_tag[15] && b_tag[14]) ? S_WB : fill_full ? S_FILL : S_RD;
+          if ((b_tag[15] && b_tag[14]) || !fill_full) mem_req <= !mem_req;
         end
-        S_WB:      if (ack_ev) begin state <= S_RD; mem_req <= !mem_req; end
+        S_WB:      if (ack_ev) begin state <= fill_full ? S_FILL : S_RD; if (!fill_full) mem_req <= !mem_req; end
         S_RD:      if (ack_ev) state <= S_FILL;
         S_FILL:    state <= S_REPLAY;
         S_REPLAY:  state <= S_RUN;
@@ -246,6 +260,9 @@ module legend_cache #(
       endcase
     end
   end
+
+  // (the line's data and enables: no reset, d_pwide says when they count)
+  always_ff @(posedge clk) if (slot_free && take_e && e_wide) begin d_pwline <= e_wline; d_pwbe <= e_wbe; end
 
   // how long the memory takes
   logic [15:0] wait_cycles;

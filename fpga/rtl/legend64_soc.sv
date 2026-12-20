@@ -94,6 +94,11 @@ module legend64_soc #(
     output logic         x_gnt,
     output logic         x_rvalid,
     output logic [63:0]  x_rdata,
+    // with x_wide the access is to the whole 64-byte line: x_wline with the enables x_wbe, or x_rline with x_rvalid
+    input  logic         x_wide = 1'b0,
+    input  logic [511:0] x_wline = '0,
+    input  logic [63:0]  x_wbe = '0,
+    output logic [511:0] x_rline,
 
     // Ethernet MAC byte streams, on the MAC's clock
     input  logic         mac_clk,      // the MAC's receive side
@@ -256,6 +261,7 @@ module legend64_soc #(
       .d2_rdata(dmem2_rdata),
       .e_req(ce_req), .e_we(ce_we), .e_addr(CA'(ce_addr[MEM_ADDR_BITS-1:0])), .e_wdata(ce_wdata), .e_be(ce_be),
       .e_gnt(ce_gnt), .e_rvalid(ce_rvalid), .e_rdata(ce_rdata),
+      .e_wide(x_wide && !e_req), .e_wline(x_wline), .e_wbe(x_wbe), .e_rline(x_rline),
       .mem_req, .mem_we, .mem_addr(c_mem_addr), .mem_wdata, .mem_ack, .mem_rdata,
       .stat_rd_count(st_rd_n), .stat_rd_cycles(st_rd_cyc), .stat_wr_count(st_wr_n), .stat_wr_cycles(st_wr_cyc),
       .stat_rd_max(st_rd_max), .stat_wr_max(st_wr_max)

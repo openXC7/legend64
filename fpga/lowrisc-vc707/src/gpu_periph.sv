@@ -22,11 +22,11 @@ module gpu_periph #(
     // the frame buffer, on the display's port
     output wire          fb_req,
     output wire          fb_we,
-    output wire  [19:0]  fb_addr,
-    output wire  [7:0]   fb_be,
-    output wire  [63:0]  fb_wdata,
+    output wire  [16:0]  fb_addr,
+    output wire  [63:0]  fb_be,
+    output wire  [511:0] fb_wdata,
     input  wire          fb_ack,
-    input  wire  [63:0]  fb_rdata,
+    input  wire  [511:0] fb_rdata,
     input  wire          sd_x_req,
     input  wire          sd_x_we,
     input  wire  [29:0]  sd_x_addr,
@@ -41,7 +41,10 @@ module gpu_periph #(
     output wire  [7:0]   x_be,
     input  wire          x_gnt,
     input  wire          x_rvalid,
-    input  wire  [63:0]  x_rdata
+    output wire          x_wide,
+    output wire  [511:0] x_wline,
+    output wire  [63:0]  x_wbe,
+    input  wire  [511:0] x_rline
 );
   (* max_fanout = 2000 *) logic rst_n = 1'b0;
   logic irq_g;

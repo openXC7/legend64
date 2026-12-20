@@ -37,6 +37,11 @@ module video_periph #(
     input  wire  [63:0] wdata,
     output reg          ack,
     output reg   [63:0] rdata,
+    // a whole line of the frame buffer at once (with fb; fb_addr[2:0] 0)
+    input  wire         fb_wide = 1'b0,
+    input  wire  [63:0] fb_wbe = 64'h0,
+    input  wire  [511:0] fb_wline = 512'h0,
+    output wire  [511:0] fb_rline,
     // the memory controller's native port, for the frame buffer (clk is the controller's clock)
     output wire         m_cmd_valid, m_cmd_we,
     output wire  [23:0] m_cmd_addr,
@@ -85,6 +90,7 @@ module video_periph #(
 
    fb_ddr the_fb (
        .clk(clk), .rst(rst), .en(go && fb), .be(we ? be : 8'h00), .addr(fb_addr), .wdata(wdata), .rdata(fb_q), .done(fb_done),
+       .wide(fb_wide), .wbe(we ? fb_wbe : 64'h0), .wline(fb_wline), .rline(fb_rline),
        .gfx_on(graphics_on), .cfg(m_cfg),
        .cmd_valid(m_cmd_valid), .cmd_we(m_cmd_we), .cmd_addr(m_cmd_addr), .cmd_ready(m_cmd_ready),
        .wd_valid(m_wd_valid), .wd_data(m_wd_data), .wd_we(m_wd_we), .wd_ready(m_wd_ready),

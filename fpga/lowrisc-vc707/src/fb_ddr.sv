@@ -52,6 +52,11 @@ module fb_ddr #(
     input  wire  [63:0] wdata,
     output reg   [63:0] rdata,
     output reg          done,
+    // or a whole line at once (the GPU): `wide', line addr[19:3], written with the enables wbe (0: a read, then on rline)
+    input  wire         wide,
+    input  wire  [63:0] wbe,
+    input  wire  [511:0] wline,
+    output wire  [511:0] rline,
     input  wire         gfx_on,      // the graphics are shown: the picture is fetched
     output wire  [7:0]  cfg,         // for ddr_share: bit 4 apart, 3:0 gap
     // the controller's native port (through ddr_share)
@@ -78,6 +83,8 @@ module fb_ddr #(
   wire [16:0] b_line   = addr[19:3];
   wire [2:0]  b_off    = addr[2:0];
   wire        b_status = &addr[19:3];
+  wire        b_wr     = wide ? wbe != 64'h0 : be != 8'h00;
+  assign      rline    = r_data;
   reg         pend;
   reg  [NW-1:0] w_valid;
   reg  [16:0]   w_tag  [NW];
@@ -114,8 +121,8 @@ module fb_ddr #(
   end
   wire        any_hit = |w_hit;
   wire        r_hit   = r_valid && r_tag == b_line;
-  wire [63:0] be_line = {56'd0, be} << {b_off, 3'b000};
-  wire [511:0] wd_line = {448'd0, wdata} << {b_off, 6'b000000};
+  wire [63:0] be_line = wide ? wbe : {56'd0, be} << {b_off, 3'b000};
+  wire [511:0] wd_line = wide ? wline : {8{wdata}};
 
   // ================================================================ the picture's side (system clock)
   (* ASYNC_REG = "TRUE" *) reg [2:0] lt_s, ft_s;
@@ -201,7 +208,7 @@ module fb_ddr #(
                 if (wdata[26:16] != 0) vh_r <= wdata[26:16];
               end
               done <= 1'b1; pend <= 1'b0;
-            end else if (be != 8'h00) begin
+            end else if (b_wr) begin
               if (any_hit || any_free) begin
                 automatic logic [IW-1:0] i = any_hit ? hit_i : free_i;
                 for (int k = 0; k < 64; k++) if (be_line[k]) w_data[i][8 * k +: 8] <= wd_line[8 * k +: 8];

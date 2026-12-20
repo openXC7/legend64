@@ -92,7 +92,7 @@ module tb;
   end
 
   video_periph #(.PIX_HZ(148_500_000)) dut (
-      .clk, .rst, .pclk, .prst, .req, .we, .addr, .fb, .fb_addr, .be, .wdata, .ack, .rdata,
+      .clk, .rst, .pclk, .prst, .req, .we, .addr, .fb, .fb_addr, .be, .wdata, .ack, .rdata, .fb_wide, .fb_wbe, .fb_wline, .fb_rline,
       .m_cmd_valid(b_cmd_valid), .m_cmd_we(b_cmd_we), .m_cmd_addr(b_cmd_addr), .m_cmd_ready(b_cmd_ready),
       .m_wd_valid(b_wd_valid), .m_wd_data(b_wd_data), .m_wd_we(b_wd_we), .m_wd_ready(b_wd_ready),
       .m_rd_valid(b_rd_valid), .m_rd_data(m_rd_data), .m_cfg,
@@ -110,6 +110,15 @@ module tb;
     do @(posedge clk); while (!ack);
     q = rdata; req <= 0;
     do @(posedge clk); while (ack);
+  endtask
+  // a whole line (the GPU's way): enables 0 a read
+  logic fb_wide = 0; logic [63:0] fb_wbe = 0; logic [511:0] fb_wline = 0; wire [511:0] fb_rline;
+  task automatic lbus(input bit w, input [16:0] a, input [63:0] b, input [511:0] d, output [511:0] l);
+    @(posedge clk); req <= 1; we <= w; fb_addr <= {a, 3'd0}; fb <= 1; be <= 8'h5a; wdata <= '1; fb_wide <= 1; fb_wbe <= b; fb_wline <= d;
+    do @(posedge clk); while (!ack);
+    l = fb_rline; req <= 0;
+    do @(posedge clk); while (ack);
+    fb_wide <= 0;
   endtask
   task automatic cell_wr(input int row, input int col, input [15:0] v);
     logic [63:0] q;
@@ -239,6 +248,18 @@ module tb;
     // a copy, as a screen is moved: scan line 1 is made from scan line 8 a doubleword at a time, then put back
     for (int xw = 0; xw < 960; xw++) begin fbus(0, 20'(8 * 960 + xw), 8'h00, 64'h0, q); fbus(1, 20'(1 * 960 + xw), 8'hff, q, q); end
     fbus(0, 20'(1 * 960 + 77), 8'h00, 64'h0, q); check("a copied doubleword", q, {8'h00, gpix(155, 8), 8'h00, gpix(154, 8)});
+    // the same a line at a time, from scan line 16, with doublewords and bytes in between
+    begin logic [511:0] l; int bad = 0;
+      for (int k = 0; k < 120; k++) begin lbus(0, 17'(16 * 120 + k), '1, '0, l); lbus(1, 17'(120 + k), '1, l, l); end
+      for (int xw = 0; xw < 960; xw++) begin fbus(0, 20'(960 + xw), 8'h00, 64'h0, q); if (q !== {8'h00, gpix(2 * xw + 1, 16), 8'h00, gpix(2 * xw, 16)}) bad++; end
+      check("doublewords wrong of a scan line copied by lines", bad, 0);
+      fbus(1, 20'(960 + 3), 8'h0f, 64'h1111_1111_2222_2222, q);
+      lbus(1, 17'(120), 64'h0000_0000_f000_0001, {16{32'h3333_3333}}, l);
+      lbus(0, 17'(120), '0, '0, l);
+      check("a line with both kinds of write: doubleword 3", l[255:192], {32'h3333_3333, 32'h2222_2222});
+      check("a line with both kinds of write: its first bytes", l[31:0], {8'h00, 16'(gpix(0, 16) >> 8), 8'h33});
+      fbus(0, 20'(960 + 3), 8'h00, 64'h0, q); check("the same by the doubleword", q, {32'h3333_3333, 32'h2222_2222});
+    end
     for (int xw = 0; xw < 960; xw++) fbus(1, 20'(1 * 960 + xw), 8'hff, {8'h00, gpix(2 * xw + 1, 1), 8'h00, gpix(2 * xw, 1)}, q);
     bus(1, 12'h800, 8'h01, 64'h1, q);            // graphics
     repeat (3) begin done = 0; wait (done); end  // (the first frame after the switch is not yet the picture)

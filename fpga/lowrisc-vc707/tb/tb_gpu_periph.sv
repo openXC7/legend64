@@ -15,14 +15,14 @@ module tb;
   logic clk = 0, rst = 1; always #5 clk = !clk;
   int errors = 0;
   logic d_req = 0, d_we, d_gnt, d_rvalid; logic [AB-1:0] d_addr; logic [63:0] d_wdata, d_rdata; logic [7:0] d_be;
-  logic x_req, x_we, x_gnt, x_rvalid; logic [29:0] x_addr; logic [63:0] x_wdata, x_rdata; logic [7:0] x_be;
+  logic x_req, x_we, x_gnt, x_rvalid; logic [29:0] x_addr; logic [63:0] x_wdata, x_rdata; logic [7:0] x_be; logic x_wide; logic [511:0] x_wline, x_rline; logic [63:0] x_wbe;
   logic mem_req, mem_we, mem_ack = 0; logic [AB-7:0] mem_addr; logic [511:0] mem_wdata, mem_rdata;
   logic [511:0] mem [1 << (AB-6)];
   legend_cache #(.LINES_LOG2(8), .ADDR_BITS(AB), .MEM_SYNC(1'b1), .I_WIDE(1'b1), .D_LINK(1'b1)) u_cache (
       .clk, .rst, .i_req(1'b0), .i_addr('0), .i_gnt(), .i_rvalid(), .i_rdata(),
       .d_req, .d_we, .d_addr, .d_wdata, .d_be, .d_gnt, .d_rvalid, .d_rdata,
       .d2_req(1'b0), .d2_we(1'b0), .d2_off('0), .d2_wdata('0), .d2_be('0), .d2_rdata(),
-      .e_req(x_req), .e_we(x_we), .e_addr(x_addr[AB-1:0]), .e_wdata(x_wdata), .e_be(x_be), .e_gnt(x_gnt), .e_rvalid(x_rvalid), .e_rdata(x_rdata),
+      .e_req(x_req), .e_we(x_we), .e_addr(x_addr[AB-1:0]), .e_wdata(x_wdata), .e_be(x_be), .e_gnt(x_gnt), .e_rvalid(x_rvalid), .e_rdata(x_rdata), .e_wide(x_wide), .e_wline(x_wline), .e_wbe(x_wbe), .e_rline(x_rline),
       .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata,
       .stat_rd_count(), .stat_rd_cycles(), .stat_wr_count(), .stat_wr_cycles(), .stat_rd_max(), .stat_wr_max());
   initial forever begin
@@ -37,15 +37,15 @@ module tb;
   gpu_periph #(.IMEM({FW, ".imem.hex"}), .DMEM_B0({FW, ".dmem.b0.hex"}), .DMEM_B1({FW, ".dmem.b1.hex"}), .DMEM_B2({FW, ".dmem.b2.hex"}), .DMEM_B3({FW, ".dmem.b3.hex"})) dut (
       .clk, .rst, .req(rq), .we(rwe), .addr(raddr), .be(rbe), .wdata(rwd), .ack(rack), .rdata(rrd), .irq, .fb_req, .fb_we, .fb_addr, .fb_be, .fb_wdata, .fb_ack, .fb_rdata,
       .sd_x_req(1'b0), .sd_x_we(1'b0), .sd_x_addr('0), .sd_x_wdata('0), .sd_x_be('0), .sd_x_gnt(), .sd_x_rvalid(),
-      .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_rdata);
+      .x_req, .x_we, .x_addr, .x_wdata, .x_be, .x_gnt, .x_rvalid, .x_wide, .x_wline, .x_wbe, .x_rline);
   // the display's port: 64 KiB of frame buffer
-  logic fb_req, fb_we, fb_ack = 0; logic [19:0] fb_addr; logic [7:0] fb_be; logic [63:0] fb_wdata, fb_rdata; logic [63:0] scr [8192]; int fb_n = 0;
+  logic fb_req, fb_we, fb_ack = 0; logic [16:0] fb_addr; logic [63:0] fb_be; logic [511:0] fb_wdata, fb_rdata; logic [63:0] scr [8192]; int fb_n = 0;
   always @(posedge clk) begin
     fb_ack <= fb_req;
     if (fb_req && !fb_ack) begin
-      fb_n++; if (fb_addr >= 8192) outside++;
-      if (fb_we) for (int b = 0; b < 8; b++) if (fb_be[b]) scr[fb_addr[12:0]][8*b+:8] <= fb_wdata[8*b+:8];
-      fb_rdata <= scr[fb_addr[12:0]];
+      fb_n++; if (fb_addr >= 1024) outside++;
+      if (fb_we) for (int b = 0; b < 64; b++) if (fb_be[b]) scr[{fb_addr[9:0], 3'(b >> 3)}][8*(b & 7)+:8] <= fb_wdata[8*b+:8];
+      for (int w = 0; w < 8; w++) fb_rdata[64*w+:64] <= scr[{fb_addr[9:0], 3'(w)}];
     end
   end
   int gpu_rd = 0, gpu_wr = 0, outside = 0;
@@ -100,7 +100,7 @@ module tb;
     fence++; put(32'h0633); put(B + FENCES); put(0); put(fence); put(0); put(7);      // FENCE: interrupt, memory, and the GPU's own caches written out first
     t0 = $time; g0 = gpu_rd + gpu_wr; rw(GHCI_RING_WPTR, wp);
     for (int k = 0; k < 30000; k++) begin mr(FENCES, q); if (q === fence) break; end
-    $display("%0t %s: fence %0d (want %0d) after %0d cycles, %0d doublewords moved", $time, n, q, fence, ($time - t0)/10, gpu_rd + gpu_wr - g0);
+    $display("%0t %s: fence %0d (want %0d) after %0d cycles, %0d requests to the cache", $time, n, q, fence, ($time - t0)/10, gpu_rd + gpu_wr - g0);
     if (q !== fence) begin dead = 1;
       errors++; want("STATUS", GHCI_STATUS, 0, 0, 0); want("FAULT_INFO", GHCI_FAULT_INFO, 0, 0, 0); want("FAULT_ADDR", GHCI_FAULT_ADDR, 0, 0, 0); want("RPTR", GHCI_RING_RPTR, 0, 0, 0);
     end

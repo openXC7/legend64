@@ -4,7 +4,7 @@
 //   registers  the SoC's register port in its memory form (legend64_soc dcsr_*: a doubleword with byte enables, `req'
 //              held until `ack', `ack' until `req' has gone) to the GPU's 64-bit AXI slave, one access at a time;
 //   memory     the GPU's AXI master, one 64-byte line to a burst of one beat, to the SoC's device port into the
-//              cache (legend64_soc x_*, a doubleword at a time): so what the GPU and the processor see is one memory,
+//              cache (legend64_soc x_*, its whole-line form): so what the GPU and the processor see is one memory,
 //              which the GPU's Linux driver counts on. The SD card host shares that port and goes first.
 //
 //   screen     what it has for the frame buffer, FB_BASE .. FB_BASE + 8 MiB - 1, to the display's own port
@@ -12,7 +12,7 @@
 //              gpu_fb_arb below shares that port between the two.
 //
 // The GPU's addresses are the processor's: main memory is BASE .. BASE + 2^MEM_BITS - 1. Anything else, and the last
-// line of the frame buffer's range (the display's registers), is answered with a decode error and goes nowhere. Doublewords of a written line with no byte enabled are passed over.
+// line of the frame buffer's range (the display's registers), is answered with a decode error and goes nowhere. 
 // One line is moved at a time; a read and a write that both wait take turns.
 `default_nettype none
 module gpu_bridge #(
@@ -66,14 +66,14 @@ module gpu_bridge #(
     output logic [1:0]   m_rresp,
     output logic         m_rvalid,
     input  wire          m_rready,
-    // the frame buffer's port: a doubleword, req held until ack, ack until req has gone
+    // the frame buffer's port: a line, req held until ack, ack until req has gone
     output logic         fb_req,
     output wire          fb_we,
-    output wire  [19:0]  fb_addr,
-    output wire  [7:0]   fb_be,
-    output wire  [63:0]  fb_wdata,
+    output wire  [16:0]  fb_addr,
+    output wire  [63:0]  fb_be,
+    output wire  [511:0] fb_wdata,
     input  wire          fb_ack,
-    input  wire  [63:0]  fb_rdata,
+    input  wire  [511:0] fb_rdata,
     // the SD card host's use of the device port, passed through
     input  wire          sd_x_req,
     input  wire          sd_x_we,
@@ -82,7 +82,7 @@ module gpu_bridge #(
     input  wire  [7:0]   sd_x_be,
     output wire          sd_x_gnt,
     output wire          sd_x_rvalid,
-    // the SoC's device port (a read's data, x_rdata, goes to both users as it is)
+    // the SoC's device port (the SD host has a read's data, x_rdata, from there as it is)
     output wire          x_req,
     output wire          x_we,
     output wire  [29:0]  x_addr,
@@ -90,7 +90,10 @@ module gpu_bridge #(
     output wire  [7:0]   x_be,
     input  wire          x_gnt,
     input  wire          x_rvalid,
-    input  wire  [63:0]  x_rdata
+    output wire          x_wide,
+    output wire  [511:0] x_wline,
+    output wire  [63:0]  x_wbe,
+    input  wire  [511:0] x_rline
 );
   // ------------------------------------------------------------------ registers
   logic rg_busy;
@@ -133,23 +136,25 @@ module gpu_bridge #(
 
   typedef enum logic [2:0] {IDLE, RD, RRESP, WR, BRESP} st_e;
   st_e        st;
-  logic [3:0] n_req, n_got;             // doublewords asked for (or passed over), and read
-  wire  [7:0] be_now  = w_be[{n_req[2:0], 3'b000}+:8];
+  logic       asked;                    // the cache has taken the request
   wire        to_fb   = st == WR ? aw_fb : ar_fb;
-  wire        want    = !n_req[3] && (st == RD || (st == WR && be_now != 8'h00));
+  wire        want    = !asked && (st == RD || st == WR);
   wire        g_req   = want && !to_fb;
   wire        fb_end  = fb_req && fb_ack;
   assign fb_we    = st == WR;
-  assign fb_addr  = {st == WR ? aw_line[16:0] : ar_line[16:0], n_req[2:0]};
-  assign fb_be    = st == WR ? be_now : 8'h00;
-  assign fb_wdata = w_q[{n_req[2:0], 6'b000000}+:64];
+  assign fb_addr  = st == WR ? aw_line[16:0] : ar_line[16:0];
+  assign fb_be    = w_be;
+  assign fb_wdata = w_q;
   wire        g_gnt   = x_gnt && !sd_x_req && g_req;
   logic       rd_sd;                    // whose the read on its way is
   assign x_req       = sd_x_req || g_req;
   assign x_we        = sd_x_req ? sd_x_we    : st == WR;
-  assign x_addr      = sd_x_req ? sd_x_addr  : {st == WR ? aw_line : ar_line, n_req[2:0], 3'b000};
-  assign x_wdata     = sd_x_req ? sd_x_wdata : w_q[{n_req[2:0], 6'b000000}+:64];
-  assign x_be        = sd_x_req ? sd_x_be    : st == WR ? be_now : 8'hff;
+  assign x_addr      = sd_x_req ? sd_x_addr  : {st == WR ? aw_line : ar_line, 6'b000000};
+  assign x_wdata     = sd_x_wdata;
+  assign x_be        = sd_x_be;
+  assign x_wide      = !sd_x_req;
+  assign x_wline     = w_q;
+  assign x_wbe       = w_be;
   assign sd_x_gnt    = x_gnt && sd_x_req;
   assign sd_x_rvalid = x_rvalid && rd_sd;
   wire   g_rvalid    = x_rvalid && !rd_sd;
@@ -165,29 +170,23 @@ module gpu_bridge #(
       if (m_wvalid && m_wready)   w_v  <= 1'b1;
       case (st)
         IDLE: begin
-          n_req <= '0; n_got <= '0;
+          asked <= 1'b0;
           if (ar_v && !(aw_v && w_v && last_rd)) begin
             last_rd <= 1'b1; m_rid <= ar_id; m_rresp <= ar_ok || ar_fb ? 2'b00 : 2'b11;
             if (ar_ok || ar_fb) st <= RD;
             else begin st <= RRESP; m_rvalid <= 1'b1; end
           end else if (aw_v && w_v) begin
             last_rd <= 1'b0; m_bid <= aw_id; m_bresp <= aw_ok || aw_fb ? 2'b00 : 2'b11;
-            if (aw_ok || aw_fb) st <= WR;
+            if ((aw_ok || aw_fb) && w_be != '0) st <= WR;
             else begin st <= BRESP; m_bvalid <= 1'b1; end
           end
         end
         RD: begin
-          if (g_gnt || fb_end) n_req <= n_req + 4'd1;
-          if (g_rvalid || fb_end) begin
-            n_got <= n_got + 4'd1;
-            if (n_got == 4'd7) begin st <= RRESP; m_rvalid <= 1'b1; end
-          end
+          if (g_gnt) asked <= 1'b1;
+          if (g_rvalid || fb_end) begin st <= RRESP; m_rvalid <= 1'b1; end
         end
         RRESP: if (m_rready) begin m_rvalid <= 1'b0; ar_v <= 1'b0; st <= IDLE; end
-        WR: begin
-          if (n_req[3]) begin st <= BRESP; m_bvalid <= 1'b1; end
-          else if (g_gnt || fb_end || be_now == 8'h00) n_req <= n_req + 4'd1;
-        end
+        WR: if (g_gnt || fb_end) begin st <= BRESP; m_bvalid <= 1'b1; end
         BRESP: if (m_bready) begin m_bvalid <= 1'b0; aw_v <= 1'b0; w_v <= 1'b0; st <= IDLE; end
         default: st <= IDLE;
       endcase
@@ -196,7 +195,7 @@ module gpu_bridge #(
     if (m_arready) begin ar_line <= m_araddr[29:6]; ar_id <= m_arid; ar_ok <= in_mem(m_araddr); ar_fb <= in_fb(m_araddr); end
     if (m_awready) begin aw_line <= m_awaddr[29:6]; aw_id <= m_awid; aw_ok <= in_mem(m_awaddr); aw_fb <= in_fb(m_awaddr); end
     if (m_wready)  begin w_q <= m_wdata; w_be <= m_wstrb; end
-    if (st == RD && (g_rvalid || fb_end)) m_rdata[{n_got[2:0], 6'b000000}+:64] <= ar_fb ? fb_rdata : x_rdata;
+    if (st == RD && (g_rvalid || fb_end)) m_rdata <= ar_fb ? fb_rdata : x_rline;
   end
 endmodule
 
