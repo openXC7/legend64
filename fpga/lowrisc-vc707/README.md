@@ -340,7 +340,7 @@ here, Debian from the card by `sdhci`; an iiyama ProLite X2483HSU on the HDMI co
 * `showpic` and `slideshow` (52 pictures of 24 bits, started by systemd at boot).
 
 A build aiming at 100 MHz (00003022) missed timing by 0.8 ns and restarted the kernel a second into its
-boot: the system stays at 75 MHz.
+boot. 100 MHz was met later, with a longer way through Vivado: see below.
 
 `linux/fbtest.c` and `linux/vplasma.c` are still written for a byte a pixel and stop on this frame buffer.
 
@@ -356,3 +356,25 @@ screen), and its `v` must find the frame buffer right and leave its picture ther
 
     make sim         # then, in the legend64 checkout: <this directory>/build/sim/sd_tb   (+nosd: an empty slot)
     make bitstream   # build/out/chip_top.bit, 75 MHz, dual issue, vector unit (RVV=0: without)
+
+## 100 MHz
+
+`make bitstream100` builds the same design (1 MiB cache, dual issue, vector unit, bit manipulation) for 100 MHz:
+bitstream 0000E005, setup +0.010 ns and hold +0.031 ns, no endpoint of 86,061 failing. Nothing in the RTL was changed
+for it. Nine tenths of the delay of the worst paths is wiring between the core and the cache, and what helped was
+(`script/timing/close100.sh`, with the worst setup slack after each step):
+
+| step | slack, ns |
+|---|---|
+| synthesis with `-retiming`; placed as if the period were 0.3 ns shorter, routed at 10 ns (`place.tcl`) | -0.252 |
+| physical optimisation in turn with the router's clean-up, two lists of steps (`post.tcl`) | -0.122, -0.053 |
+| the wiring taken out, routed again (`NoTimingRelaxation`) and optimised again (`reroute.tcl`) | -0.001 |
+| one kind of move at a time, 0.030 ns tighter than needed (`finish.tcl`) | +0.010 |
+
+Without `-retiming` the first step ends at -0.445 ns. Smaller caches, a core without the bit-manipulation unit or the
+late ALU, and placing the core by hand around the cache all came out worse. The margin is thin and the result is one
+layout's: the same design differs by 0.2 ns and more between placements, so after a change to the RTL the
+steps may end short of 100 MHz. At 95 MHz the first two steps were enough, with 0.001 ns
+to spare.
+
+On the board (by JTAG, Debian over NFS): CoreMark 330 a second, 344 with Zba, Zbb, Zbs, Zbc and Zicond (280 and 291 at 85 MHz).

@@ -4,6 +4,8 @@
 #   make sim        the SD slot's simulation with a card model         -> build/sim/sd_tb (run from $(LEGEND64))
 #   make sim-video  the text display's simulation on its own           -> build/sim-video/video_tb
 #   make bitstream  Vivado: synthesis to bitstream                     -> build/out/chip_top.bit
+#   make bitstream100  the same at 100 MHz, in the steps that met timing there (script/timing/, some five hours)
+#                                                                      -> build/out100/chip_top.bit
 #   make hdmi-test  a test card on HDMI and nothing else (hdmi_test/), a few minutes -> build/hdmi_test/hdmi_test.bit
 #   make sim-hdmi-test  its simulation: the frame's timing, and every pixel against the card
 # LEGEND64: the legend64 checkout, by default the one this directory is in (fpga/lowrisc-vc707);
@@ -50,6 +52,12 @@ bitstream: monitor
 	  $(VIVADO) -mode batch -nojournal -log $(OUT)/out/vivado.log -source $(here)/script/build.tcl \
 	  -tclargs $(LEGEND64) $(OUT)/out $(PERIOD) $(CLK_HZ) $(BUILD_ID) litedram $(CACHE_LOG2) 8 8 12 $(SYNC) > $(OUT)/out/vivado.out 2>&1
 	@grep -a "STAGE" $(OUT)/out/vivado.out | grep -v puts
+
+# 100 MHz: the monitor and the memory controller for that clock, then script/timing/close100.sh
+bitstream100:
+	$(MAKE) monitor OUT=$(OUT)/mon100 LITEDRAM=$(LEGEND64)/fpga/litedram/build100
+	LEGEND_ETH=$(ETH) LEGEND_LITEDRAM=$(LEGEND64)/fpga/litedram/build100 LEGEND_BOOT_HEX=$(OUT)/mon100/boot.hex \
+	  VIVADO=$(VIVADO) script/timing/close100.sh $(LEGEND64) $(OUT)/out100 $(if $(filter-out 00003027,$(BUILD_ID)),$(BUILD_ID),0000E005)
 
 hdmi-test:
 	@mkdir -p $(OUT)/hdmi_test
