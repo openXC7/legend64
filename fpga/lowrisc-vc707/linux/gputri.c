@@ -173,6 +173,33 @@ static void vertex(int i, float x, float y, float r, float gr, float b)
 	v[0] = x; v[1] = y; v[2] = 0.5f; v[3] = 1; v[4] = r; v[5] = gr; v[6] = b; v[7] = 1;
 }
 
+/* -2: the same turning with the screen's two buffers: drawn in the one that is not shown, then turned over */
+enum { VA_FB2 = 0x1000000 };
+static void two(int m)
+{
+	char l[200]; unsigned long long from, to; FILE *f = fopen("/proc/iomem", "r");
+	volatile uint32_t *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, FB_PA + 0x7ff000) , *r = p + 0xfe0 / 4;
+	while (f && fgets(l, sizeof l, f)) if (strstr(l, "System RAM") && sscanf(l, "%llx-%llx", &from, &to) == 2 && to >= 0xbf000000ull) {
+		printf("no second buffer: Linux has its memory (%llx-%llx)\n", from, to); errors++; return; }
+	if (f) fclose(f);
+	if (p == MAP_FAILED) { perror("registers"); errors++; return; }
+	uint32_t low = r[0] & 0x3fffffff;                      /* doubleword 4: the first line shown and the round */
+	map(VA_FB2, FB_PA + 0x800000, FB_LEN, 0x60000, COMP + 0x180);
+	for (int b = 0; b < 2; b++) { fill(b ? VA_FB2 : VA_FB, FB_LEN & ~0xfffu, 0x00202020); go("clear", 20); }
+	r[0] = low | 1u << 31; double t = now(); while (!(r[0] >> 30 & 1)) if (now() - t > 1) { printf("ERROR the buffers do not turn over: %08x\n", r[0]); errors++; return; }
+	printf("turned over after %.1f ms\n", (now() - t) * 1e3);
+	enum { F = 270 }; double wait = 0, t0 = now();
+	for (int i = 0; i < F; i++) {
+		uint32_t to = i & 1;                           /* the second is shown first: so draw in the first */
+		for (int k = 0; k < 3; k++) { double q = i * 2 * M_PI / 90 + k * 2 * M_PI / 3; vertex(6 + k, 0.95 * sin(q), -0.95 * cos(q), k == 0, k == 1, k == 2); }
+		mb();
+		draw((to ? VA_FB2 : VA_FB) + 284 * 7680 + 704 * 4, 512, 512, 7680, 3, 6); go("a frame", 10);
+		t = now(); r[0] = (low & 0x3fffffff) | to << 31; while ((r[0] >> 30 & 1) != to) ; wait += now() - t;
+	}
+	t = now() - t0; printf("turning with two buffers: %d frames in %.2f s, %.1f a second (%.1f ms of each waiting for the screen)\n", F, t, F / t, wait / F * 1e3);
+	r[0] = low & 0x3fffffff;
+}
+
 int main(int argc, char **argv)
 {
 	int screen = !(argc > 1 && !strcmp(argv[1], "-n")), m = open("/dev/mem", O_RDWR | O_SYNC);
@@ -249,6 +276,7 @@ int main(int argc, char **argv)
 			draw(VA_FB + 284 * 7680 + 704 * 4, 512, 512, 7680, 3, 6); go("a frame", 10);
 		}
 		t = now() - t; printf("turning, 512 x 512: %d frames in %.2f s, %.1f a second\n", F, t, F / t);
+		if (argc > 1 && !strcmp(argv[1], "-2")) two(m);
 	}
 	if (!contiguous()) { errors++; printf("ERROR the memory was moved during the test\n"); }
 	wr(CTRL, 1); wr(FW_CTRL, 0);
