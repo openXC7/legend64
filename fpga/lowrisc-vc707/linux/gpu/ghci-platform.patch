@@ -181,8 +181,8 @@ diff -ru a/ghci_drv.h b/ghci_drv.h
  	/* From the register window, before the ring runs. */
 diff -ru a/ghci_hw.c b/ghci_hw.c
 --- a/ghci_hw.c	2026-12-20 14:26:29.864806572 +0000
-+++ b/ghci_hw.c	2026-12-20 14:26:29.902997896 +0000
-@@ -156,18 +156,18 @@
++++ b/ghci_hw.c	2026-12-20 14:35:29.223946075 +0000
+@@ -156,27 +156,53 @@
  
  	gdev->dma_bits = bits;
  
@@ -204,7 +204,42 @@ diff -ru a/ghci_hw.c b/ghci_hw.c
  
  	return 0;
  }
-@@ -205,7 +205,7 @@
+ 
++/*
++ * The command processor's firmware (atg1_regs.vh: CPFW_CTRL [1] RUN,
++ * CPFW_STATUS [15:8] state, 2 once it runs, [0] and [3] fault and held).
++ * Its image is in the bitstream, but nothing starts it: without it the
++ * few commands the hardware does by itself work and the next one waits
++ * for ever.
++ */
++#define GHCI_CPFW_CTRL		0x170
++#define GHCI_CPFW_STATUS	0x174
++#define GHCI_CPFW_RUN		BIT(1)
++#define GHCI_CPFW_START_MS	1000u
++
++static int ghci_start_firmware(struct ghci_device *gdev)
++{
++	int ret;
++
++	ghci_write(gdev, GHCI_CPFW_CTRL, GHCI_CPFW_RUN);
++	ret = ghci_wait_reg(gdev, GHCI_CPFW_STATUS, 0xff09, 0x0201,
++			    GHCI_CPFW_START_MS);
++	if (ret)
++		drm_err(&gdev->drm, "the firmware does not start (status %08x)\n",
++			ghci_read(gdev, GHCI_CPFW_STATUS));
++	return ret;
++}
++
+ static int ghci_reset(struct ghci_device *gdev)
+ {
+ 	u32 status;
+ 	int ret;
+ 
++	ghci_write(gdev, GHCI_CPFW_CTRL, 0);
+ 	ghci_write(gdev, GHCI_REG_CTRL, GHCI_CTRL_RESET);
+ 	ret = ghci_wait_reg(gdev, GHCI_REG_CTRL, GHCI_CTRL_RESET, 0,
+ 			    gdev->reset_wait_ms);
+@@ -205,7 +231,7 @@
   */
  static void ghci_free_memory(struct ghci_device *gdev)
  {
@@ -213,7 +248,7 @@ diff -ru a/ghci_hw.c b/ghci_hw.c
  
  	ghci_pt_free_all(gdev);
  
-@@ -248,7 +248,7 @@
+@@ -248,7 +274,7 @@
  
  static int ghci_alloc_memory(struct ghci_device *gdev)
  {
@@ -222,17 +257,19 @@ diff -ru a/ghci_hw.c b/ghci_hw.c
  
  	gdev->ring = dma_alloc_coherent(dev, gdev->ring_bytes, &gdev->ring_dma,
  					GFP_KERNEL);
-@@ -321,9 +321,6 @@
+@@ -321,9 +347,8 @@
  	if (!gdev->polled)
  		ctrl |= GHCI_CTRL_IRQ_GLOBAL;
  
 -	/* The GPU makes no memory access before Bus Master Enable
 -	 * (ghci.md 15.2). */
 -	pci_set_master(gdev->pdev);
++	/* (A failure is reported there, and the first command then times out.) */
++	ghci_start_firmware(gdev);
  	wmb();
  	ghci_write(gdev, GHCI_REG_CTRL, ctrl);
  	WRITE_ONCE(gdev->running, true);
-@@ -365,7 +362,6 @@
+@@ -365,7 +390,6 @@
  		stopped = false;
  
  	ghci_write(gdev, GHCI_REG_CTRL, 0);
@@ -240,7 +277,7 @@ diff -ru a/ghci_hw.c b/ghci_hw.c
  	WRITE_ONCE(gdev->running, false);
  
  	return stopped;
-@@ -418,7 +414,7 @@
+@@ -418,7 +442,7 @@
  	if (ghci_has_walker(gdev))
  		return DRM_GHCI_PROTECTION_MMU;
  
