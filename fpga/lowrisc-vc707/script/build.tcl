@@ -87,17 +87,27 @@ if {[info exists ::env(LEGEND_PIX)] && [llength $::env(LEGEND_PIX)] == 4} {
     lassign $::env(LEGEND_PIX) pdc pm pd phz
     lappend bmdef -generic PIX_DIVCLK=$pdc -generic PIX_MULT=$pm -generic PIX_DIV=$pd -generic PIX_HZ=$phz
 }
-synth_design {*}$bmdef -top chip_top -include_dirs [concat $core_inc [list $brd/src]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
+# For timing work: LEGEND_BM=none builds the core without that unit; LEGEND_GENERICS="NAME=value ...": more of chip_top's
+# parameters; LEGEND_SYNTH: more arguments to synth_design; LEGEND_SYNTH_ONLY=1 stops after synthesis;
+# LEGEND_MARGIN=<ns>: the core's clock is placed as if its period were that much shorter, and routed at its own.
+proc envor {n d} {if {[info exists ::env($n)]} {return $::env($n)}; return $d}
+if {[envor LEGEND_BM 0] eq "none"} {lappend bmdef -verilog_define LEGEND_NO_BITMANIP}
+foreach g [envor LEGEND_GENERICS ""] {lappend bmdef -generic $g}
+set margin [envor LEGEND_MARGIN 0]
+synth_design {*}$bmdef {*}[envor LEGEND_SYNTH ""] -top chip_top -include_dirs [concat $core_inc [list $brd/src]] -part xc7vx485tffg1761-2 -verilog_define SYNTHESIS \
     -generic LITEDRAM=1'b$litedram -generic SYS_DIV=$sys_div -generic CLK_HZ=$clk_hz -generic BUILD_ID=32'h$build_id \
     -generic BOOT_HEX=$boothex -generic DUAL_ISSUE=$dual -generic RVV=1'b$rvv -generic SDCARD=1'b$sdcard -generic CACHE_LINES_LOG2=$cache_log2 -generic TLB_ENTRIES=$tlb_entries -generic TX_IFG=$tx_ifg -generic SYNC_CLK=1'b$sync
 write_checkpoint -force $out/synth.dcp
 report_utilization -file $out/util_synth.rpt
 report_timing_summary -file $out/timing_synth.rpt -max_paths 5
 puts "STAGE synth done"
+if {[envor LEGEND_SYNTH_ONLY 0]} {exit}
 
 opt_design -directive Explore
+if {$margin > 0} {set_clock_uncertainty -setup $margin [get_clocks main_clkout0]}
 place_design -directive ExtraTimingOpt
 phys_opt_design -directive AggressiveExplore
+if {$margin > 0} {set_clock_uncertainty -setup 0 [get_clocks main_clkout0]}
 write_checkpoint -force $out/place.dcp
 route_design -directive Explore
 phys_opt_design -directive AggressiveExplore

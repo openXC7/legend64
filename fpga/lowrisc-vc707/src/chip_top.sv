@@ -425,6 +425,8 @@ module chip_top #(
 `ifdef LEGEND_BITMANIP
                 // a legend64 that has the bit-manipulation and cryptography instructions (its legend64_bm.sv)
                 , .BITMANIP(1'b1)
+`elsif LEGEND_NO_BITMANIP
+                , .BITMANIP(1'b0)
 `endif
                 ) u_soc (
       .clk(clk_sys), .rst(rst_sys), .ddr_ready(ddr_ready || LITEDRAM), .ddr_soft(LITEDRAM),
