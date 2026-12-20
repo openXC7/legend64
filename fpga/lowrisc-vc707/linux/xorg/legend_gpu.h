@@ -6,6 +6,7 @@ enum { GPU_COPY_MIN = 12, GPU_SCRATCH = 0x40000, GPU_SCRATCH_PITCH = 1920 * 4, G
 void *gpu_open(const char *dev, size_t bytes);
 void gpu_close(void);
 int gpu_failed(void);
+void *gpu_shared(size_t *size, int *share);
 uint64_t gpu_arena(const void *p);
 uint64_t gpu_screen(int buffer);
 uint64_t gpu_scratch(void);

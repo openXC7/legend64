@@ -74,6 +74,18 @@ void *gpu_open(const char *dev, size_t bytes)
 }
 void gpu_close(void) { if (arena) munmap(arena, arena_size); arena = 0; if (fd >= 0) close(fd); fd = -1; }
 
+/* memory for another driver in this program (OpenGL's: GL_EXT_memory_object_fd) to draw in, and the processor */
+void *gpu_shared(size_t *size, int *share)
+{
+	struct drm_ghci_bo_create b = { .size = *size = (*size + 4095) & ~(size_t)4095 };
+	void *p = 0;
+	if (io(DRM_IOCTL_GHCI_BO_CREATE, &b)) return 0;
+	struct drm_ghci_bo_mmap_offset m = { .handle = b.handle }; struct drm_prime_handle h = { .handle = b.handle, .flags = DRM_CLOEXEC | DRM_RDWR };
+	if (!io(DRM_IOCTL_GHCI_BO_MMAP_OFFSET, &m) && !io(DRM_IOCTL_PRIME_HANDLE_TO_FD, &h) && (p = mmap(0, *size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset)) == MAP_FAILED) p = 0;
+	*share = h.fd;
+	return p;
+}
+
 uint64_t gpu_arena(const void *p) { return arena_va + ((const uint8_t *)p - arena); }
 uint64_t gpu_screen(int buffer) { return screen_va + (buffer ? 0x800000 : 0); }
 uint64_t gpu_scratch(void) { return arena_va + GPU_SCRATCH; }

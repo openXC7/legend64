@@ -1,3 +1,14 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -3868,7 +3868,7 @@
+       U_TRANSFER_HELPER_SEPARATE_Z32S8 | U_TRANSFER_HELPER_SEPARATE_STENCIL |
+       U_TRANSFER_HELPER_INTERLEAVE_IN_PLACE |
+       U_TRANSFER_HELPER_MSAA_MAP |
+-      (!screen->have_D24_UNORM_S8_UINT ? U_TRANSFER_HELPER_Z24_IN_Z32F : 0));
++      (!screen->have_X8_D24_UNORM_PACK32 ? U_TRANSFER_HELPER_Z24_IN_Z32F : 0));
+ 
+    if (screen->info.have_KHR_external_memory_fd || screen->info.have_KHR_external_memory_win32) {
+       pscreen->resource_get_handle = zink_resource_get_handle;
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
 @@ -973,7 +973,8 @@
@@ -28,3 +39,253 @@
        ghcivk_emit_scissor(cmd, &dyn->vp.scissors[0]);
     }
     if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS)) {
+--- a/src/ghci/vulkan/ghcivk_device.c
++++ b/src/ghci/vulkan/ghcivk_device.c
+@@ -235,6 +235,7 @@
+ 
+ fail_null_bo:
+    ghcivk_priv_bo_destroy(device, &device->null_bo);
++   ghcivk_bo_cache_finish(device);
+ fail_vm:
+    ghci_vm_destroy(&pdev->dev, device->vm_id);
+ fail_va:
+@@ -258,6 +259,7 @@
+    if (device->queue.vk.base.device)
+       vk_queue_finish(&device->queue.vk);
+    ghcivk_priv_bo_destroy(device, &device->null_bo);
++   ghcivk_bo_cache_finish(device);
+    ghci_vm_destroy(&ghcivk_device_physical(device)->dev, device->vm_id);
+    if (device->is_mmu)
+       util_vma_heap_finish(&device->va_heap);
+--- a/src/ghci/vulkan/ghcivk_memory.c
++++ b/src/ghci/vulkan/ghcivk_memory.c
+@@ -80,6 +80,98 @@
+    ghcivk_va_free(device, va, size);
+ }
+ 
++/*
++ * Unmapping costs the CP a scan of the session's whole page table (more than
++ * 100 ms on a small GPU), and a program may replace buffers every frame: the
++ * objects freed are kept, mapped, for the next allocation of the same size.
++ * Vulkan frees memory only when the GPU has done with it.  Code is not kept
++ * (instruction caches), nor what another process may hold.
++ */
++static bool
++ghcivk_bo_cache_take(struct ghcivk_device *device, uint64_t size,
++                     uint32_t bo_flags, uint32_t vm_flags, struct ghci_bo *bo,
++                     uint64_t *gpu_va)
++{
++   bool found = false;
++
++   simple_mtx_lock(&device->va_lock);
++   for (uint32_t i = device->bo_cache_count; i-- > 0;) {
++      struct ghcivk_cached_bo *c = &device->bo_cache[i];
++      if (c->bo.size != size || c->bo.flags != bo_flags ||
++          c->vm_flags != vm_flags)
++         continue;
++      *bo = c->bo;
++      *gpu_va = c->gpu_va;
++      device->bo_cache_bytes -= size;
++      device->bo_cache_count--;
++      memmove(c, c + 1, (device->bo_cache_count - i) * sizeof(*c));
++      found = true;
++      break;
++   }
++   simple_mtx_unlock(&device->va_lock);
++
++   return found;
++}
++
++static void
++ghcivk_bo_release(struct ghcivk_device *device, struct ghci_bo *bo,
++                  uint64_t gpu_va)
++{
++   struct ghcivk_physical_device *pdev = ghcivk_device_physical(device);
++
++   if (device->is_mmu)
++      ghcivk_unbind_bo_va(device, gpu_va, bo->size);
++   ghci_bo_unmap(bo);
++   ghci_bo_close(&pdev->dev, bo);
++}
++
++static void
++ghcivk_bo_cache_put(struct ghcivk_device *device, struct ghci_bo *bo,
++                    uint64_t gpu_va, uint32_t vm_flags)
++{
++   if (!device->is_mmu || bo->size > GHCIVK_BO_CACHE_BYTES / 4) {
++      ghcivk_bo_release(device, bo, gpu_va);
++      return;
++   }
++
++   for (;;) {
++      struct ghcivk_cached_bo old;
++
++      simple_mtx_lock(&device->va_lock);
++      if (device->bo_cache_count < GHCIVK_BO_CACHE_COUNT &&
++          device->bo_cache_bytes + bo->size <= GHCIVK_BO_CACHE_BYTES) {
++         device->bo_cache[device->bo_cache_count++] =
++            (struct ghcivk_cached_bo) { *bo, gpu_va, vm_flags };
++         device->bo_cache_bytes += bo->size;
++         simple_mtx_unlock(&device->va_lock);
++         return;
++      }
++      old = device->bo_cache[0];
++      device->bo_cache_bytes -= old.bo.size;
++      device->bo_cache_count--;
++      memmove(&device->bo_cache[0], &device->bo_cache[1],
++              device->bo_cache_count * sizeof(old));
++      simple_mtx_unlock(&device->va_lock);
++      ghcivk_bo_release(device, &old.bo, old.gpu_va);
++   }
++}
++
++/* The VM goes next, and the mappings with it: no unmapping. */
++void
++ghcivk_bo_cache_finish(struct ghcivk_device *device)
++{
++   struct ghcivk_physical_device *pdev = ghcivk_device_physical(device);
++
++   for (uint32_t i = 0; i < device->bo_cache_count; i++) {
++      struct ghcivk_cached_bo *c = &device->bo_cache[i];
++      ghcivk_va_free(device, c->gpu_va, c->bo.size);
++      ghci_bo_unmap(&c->bo);
++      ghci_bo_close(&pdev->dev, &c->bo);
++   }
++   device->bo_cache_count = 0;
++   device->bo_cache_bytes = 0;
++}
++
+ VkResult
+ ghcivk_priv_bo_create(struct ghcivk_device *device, uint64_t size,
+                       uint32_t bo_flags, uint32_t vm_flags, bool map,
+@@ -89,6 +181,17 @@
+    uint64_t alloc_size = align64(MAX2(size, 4096u), 4096u);
+ 
+    memset(out, 0, sizeof(*out));
++   out->vm_flags = vm_flags;
++   if (map && !(vm_flags & DRM_GHCI_VM_BIND_EXEC) &&
++       ghcivk_bo_cache_take(device, alloc_size, bo_flags, vm_flags, &out->bo,
++                            &out->gpu_va)) {
++      if (ghci_bo_map(&pdev->dev, &out->bo) == 0) {
++         memset(out->bo.map, 0, alloc_size); /* as a new object's */
++         return VK_SUCCESS;
++      }
++      ghcivk_bo_release(device, &out->bo, out->gpu_va);
++      out->gpu_va = 0;
++   }
+    if (ghci_bo_create(&pdev->dev, alloc_size, bo_flags, &out->bo) < 0)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+@@ -122,11 +225,10 @@
+    if (!bo || !bo->bo.handle)
+       return;
+ 
+-   struct ghcivk_physical_device *pdev = ghcivk_device_physical(device);
+-   if (device->is_mmu)
+-      ghcivk_unbind_bo_va(device, bo->gpu_va, bo->bo.size);
+-   ghci_bo_unmap(&bo->bo);
+-   ghci_bo_close(&pdev->dev, &bo->bo);
++   if (bo->vm_flags & DRM_GHCI_VM_BIND_EXEC)
++      ghcivk_bo_release(device, &bo->bo, bo->gpu_va);
++   else
++      ghcivk_bo_cache_put(device, &bo->bo, bo->gpu_va, bo->vm_flags);
+    memset(bo, 0, sizeof(*bo));
+ }
+ 
+@@ -167,8 +269,17 @@
+          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+       }
+       close(fd_info->fd);
++      mem->shared = true;
+       alloc_size = align64(MAX2(mem->bo.size, alloc_size), 4096u);
+    } else {
++      if (device->is_mmu &&
++          ghcivk_bo_cache_take(device, alloc_size, bo_flags,
++                               DRM_GHCI_VM_BIND_READ | DRM_GHCI_VM_BIND_WRITE |
++                                  DRM_GHCI_VM_BIND_EXEC,
++                               &mem->bo, &mem->gpu_va)) {
++         *pMemory = ghcivk_device_memory_to_handle(mem);
++         return VK_SUCCESS;
++      }
+       if (ghci_bo_create(&pdev->dev, alloc_size, bo_flags, &mem->bo) < 0) {
+          vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+          return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+@@ -205,11 +316,12 @@
+    if (!mem)
+       return;
+ 
+-   struct ghcivk_physical_device *pdev = ghcivk_device_physical(device);
+-   if (device->is_mmu)
+-      ghcivk_unbind_bo_va(device, mem->gpu_va, mem->bo.size);
+-   ghci_bo_unmap(&mem->bo);
+-   ghci_bo_close(&pdev->dev, &mem->bo);
++   if (mem->shared)
++      ghcivk_bo_release(device, &mem->bo, mem->gpu_va);
++   else
++      ghcivk_bo_cache_put(device, &mem->bo, mem->gpu_va,
++                          DRM_GHCI_VM_BIND_READ | DRM_GHCI_VM_BIND_WRITE |
++                             DRM_GHCI_VM_BIND_EXEC);
+    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+ }
+ 
+@@ -280,6 +392,7 @@
+    if (ghci_bo_export_fd(&pdev->dev, &mem->bo, DRM_CLOEXEC | DRM_RDWR, pFd) < 0)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   mem->shared = true;
+    return VK_SUCCESS;
+ }
+ 
+--- a/src/ghci/vulkan/ghcivk_private.h
++++ b/src/ghci/vulkan/ghcivk_private.h
+@@ -102,12 +102,22 @@
+ struct ghcivk_priv_bo {
+    struct ghci_bo bo;
+    uint64_t gpu_va;
++   uint32_t vm_flags;
+ };
+ 
+ struct ghcivk_queue {
+    struct vk_queue vk;
+ };
+ 
++/* A buffer object no longer used, kept with its mappings to be used again. */
++struct ghcivk_cached_bo {
++   struct ghci_bo bo;
++   uint64_t gpu_va;
++   uint32_t vm_flags;
++};
++#define GHCIVK_BO_CACHE_COUNT 128
++#define GHCIVK_BO_CACHE_BYTES (96ull << 20)
++
+ struct ghcivk_device {
+    struct vk_device vk;
+    struct ghcivk_queue queue;
+@@ -117,6 +127,11 @@
+    simple_mtx_t va_lock;
+    struct util_vma_heap va_heap;
+ 
++   /* Oldest first; under va_lock. */
++   struct ghcivk_cached_bo bo_cache[GHCIVK_BO_CACHE_COUNT];
++   uint32_t bo_cache_count;
++   uint64_t bo_cache_bytes;
++
+    /* Zeroed 4 KiB buffer used for null descriptors (VK_EXT_robustness2). */
+    struct ghcivk_priv_bo null_bo;
+ };
+@@ -133,6 +148,7 @@
+ VkResult ghcivk_priv_bo_create(struct ghcivk_device *device, uint64_t size,
+                                uint32_t bo_flags, uint32_t vm_flags,
+                                bool map, struct ghcivk_priv_bo *out);
++void ghcivk_bo_cache_finish(struct ghcivk_device *device);
+ void ghcivk_priv_bo_destroy(struct ghcivk_device *device,
+                             struct ghcivk_priv_bo *bo);
+ 
+@@ -140,6 +156,7 @@
+    struct vk_device_memory vk;
+    struct ghci_bo bo;
+    uint64_t gpu_va;
++   bool shared; /* imported or exported: not kept for reuse */
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(ghcivk_device_memory, vk.base, VkDeviceMemory,
