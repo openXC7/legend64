@@ -260,7 +260,7 @@
 		 * the processor's cache */
 		gpu@40100000 {
 			compatible = "awemorris,ghci-1.0";
-			reg = <0x0 0x40100000 0x0 0x20000>;
+			reg = <0x0 0x40100000 0x0 0x20000>, <0x0 0x40800000 0x0 0x1000000>;	/* registers; the screen's two buffers */
 			interrupt-parent = <&plic>;
 			interrupts = <3>;
 		};

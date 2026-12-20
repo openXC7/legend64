@@ -1,5 +1,6 @@
---- a/ghci_drv.c
-+++ b/ghci_drv.c
+diff -ruN a/ghci_drv.c b/ghci_drv.c
+--- a/ghci_drv.c	2026-12-20 14:26:29.864636316 +0000
++++ b/ghci_drv.c	2026-12-20 18:25:24.523691539 +0000
 @@ -5,16 +5,14 @@
   */
  
@@ -59,11 +60,15 @@
  	if (ret) {
  		drm_warn(&gdev->drm, "interrupt %d not taken (%d); polling\n",
  			 gdev->irq, ret);
-@@ -100,32 +94,25 @@
+@@ -100,32 +94,35 @@
  	gdev->polled = false;
  }
  
 -static int ghci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++static unsigned long ghci_screen[2];
++module_param_array_named(screen, ghci_screen, ulong, NULL, 0444);
++MODULE_PARM_DESC(screen, "the display's memory, address,size, where the device tree's second reg does not say");
++
 +static int ghci_probe(struct platform_device *pdev)
  {
  	struct ghci_device *gdev;
@@ -85,23 +90,28 @@
  
 -	gdev->pdev = pdev;
 -	pci_set_drvdata(pdev, gdev);
--
--	ret = pcim_iomap_regions(pdev, BIT(0), DRM_GHCI_DRIVER_NAME);
--	if (ret)
--		return ret;
 +	gdev->dev = &pdev->dev;
 +	platform_set_drvdata(pdev, gdev);
  
--	gdev->mmio = pcim_iomap_table(pdev)[0];
+-	ret = pcim_iomap_regions(pdev, BIT(0), DRM_GHCI_DRIVER_NAME);
+-	if (ret)
+-		return ret;
 +	gdev->mmio = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 +	if (IS_ERR(gdev->mmio))
 +		return PTR_ERR(gdev->mmio);
 +	if (resource_size(res) < GHCI_WINDOW_BYTES)
 +		return -ENODEV;
  
+-	gdev->mmio = pcim_iomap_table(pdev)[0];
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	gdev->screen_pa = res ? res->start : ghci_screen[0];
++	gdev->screen_size = res ? resource_size(res) : ghci_screen[1];
++	if (!PAGE_ALIGNED(gdev->screen_pa) || !PAGE_ALIGNED(gdev->screen_size))
++		return -EINVAL;
+ 
  	gdev->ring_bytes = ghci_ring_kib << 10;
  	if (gdev->ring_bytes < GHCI_RING_BYTES_MIN ||
-@@ -172,9 +159,9 @@
+@@ -172,9 +169,9 @@
  	return ret;
  }
  
@@ -113,7 +123,7 @@
  
  	drm_dev_unplug(&gdev->drm);
  	ghci_disp_fini(gdev);
-@@ -182,9 +169,9 @@
+@@ -182,9 +179,9 @@
  	ghci_hw_fini(gdev);
  }
  
@@ -125,7 +135,7 @@
  
  	if (!gdev)
  		return;
-@@ -194,22 +181,23 @@
+@@ -194,22 +191,23 @@
  	ghci_hw_fini(gdev);
  }
  
@@ -157,8 +167,9 @@
  
  /*
   * The source is under the Zlib license (see each file's SPDX line), which
---- a/ghci_drv.h
-+++ b/ghci_drv.h
+diff -ruN a/ghci_drv.h b/ghci_drv.h
+--- a/ghci_drv.h	2026-12-20 14:26:29.864691291 +0000
++++ b/ghci_drv.h	2026-12-20 18:25:24.523563463 +0000
 @@ -13,6 +13,7 @@
  #ifndef GHCI_DRV_H
  #define GHCI_DRV_H
@@ -185,7 +196,16 @@
  	void __iomem *mmio;
  
  	/* From the register window, before the ring runs. */
-@@ -207,6 +208,7 @@
+@@ -94,6 +95,8 @@
+ 	u64 local_base;
+ 	u64 local_size;
+ 	u64 host_limit;
++	phys_addr_t screen_pa;	/* the display's memory, or size 0 */
++	size_t screen_size;
+ 	unsigned int dma_bits;
+ 
+ 	/* MMU virtual address space range (0 when flat). */
+@@ -207,6 +210,7 @@
  	struct drm_sched_entity entity;
  	u64 init_pt_pa;
  	u32 init_pt_bytes;
@@ -193,7 +213,7 @@
  };
  
  struct ghci_bo {
-@@ -227,10 +229,14 @@
+@@ -227,10 +231,14 @@
  	return container_of(to_drm_gem_shmem_obj(obj), struct ghci_bo, base);
  }
  
@@ -209,7 +229,15 @@
  };
  
  struct ghci_vm_map_seg {
-@@ -357,6 +363,7 @@
+@@ -331,6 +339,7 @@
+ /* ghci_gem.c */
+ struct drm_gem_object *ghci_gem_create_object(struct drm_device *drm,
+ 					      size_t size);
++struct ghci_bo *ghci_bo_create_screen(struct ghci_device *gdev, u32 flags);
+ struct ghci_bo *ghci_bo_create(struct ghci_device *gdev, size_t size,
+ 			       u32 flags);
+ int ghci_bo_gpu_addr(struct ghci_device *gdev, struct ghci_bo *bo, u64 *addr);
+@@ -357,6 +366,7 @@
  void ghci_vm_bind_commit(struct ghci_vm *vm,
  			 const struct drm_ghci_vm_bind_op *ops, u32 num_ops,
  			 struct ghci_job *job);
@@ -217,8 +245,82 @@
  int ghci_vm_emit_bind_locked(struct ghci_device *gdev, struct ghci_job *job);
  int ghci_pt_alloc_session(struct ghci_device *gdev, u32 session_id, bool is_root,
  			  u32 bytes, u32 align, u64 *pa_out);
---- a/ghci_hw.c
-+++ b/ghci_hw.c
+diff -ruN a/ghci_gem.c b/ghci_gem.c
+--- a/ghci_gem.c	2026-12-20 14:26:29.864750787 +0000
++++ b/ghci_gem.c	2026-12-20 18:25:24.523989885 +0000
+@@ -202,6 +202,69 @@
+ 	return bo;
+ }
+ 
++/*
++ * The display's memory: one run of bus addresses that is not the kernel's
++ * memory, mapped uncached as the frame buffer device maps it.
++ */
++static int ghci_bo_screen_mmap(struct drm_gem_object *obj,
++			       struct vm_area_struct *vma)
++{
++	struct ghci_bo *bo = to_ghci_bo(obj);
++
++	if (bo->flags & DRM_GHCI_BO_NO_MMAP)
++		return -EPERM;
++
++	vma->vm_pgoff = 0;	/* (the offset is the object's fake one) */
++	vma->vm_ops = &ghci_gem_dma_vm_ops;
++	vma->vm_page_prot = pgprot_noncached(vm_get_page_prot(vma->vm_flags));
++	return io_remap_pfn_range(vma, vma->vm_start, PHYS_PFN(bo->dma_addr),
++				  vma->vm_end - vma->vm_start,
++				  vma->vm_page_prot);
++}
++
++static int ghci_bo_screen_vmap(struct drm_gem_object *obj,
++			       struct iosys_map *map)
++{
++	return -EOPNOTSUPP;
++}
++
++static struct sg_table *ghci_bo_screen_get_sg_table(struct drm_gem_object *obj)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static const struct drm_gem_object_funcs ghci_gem_screen_funcs = {
++	.free = ghci_bo_dma_free,
++	.print_info = ghci_bo_dma_print_info,
++	.get_sg_table = ghci_bo_screen_get_sg_table,
++	.vmap = ghci_bo_screen_vmap,
++	.mmap = ghci_bo_screen_mmap,
++	.vm_ops = &ghci_gem_dma_vm_ops,
++};
++
++struct ghci_bo *ghci_bo_create_screen(struct ghci_device *gdev, u32 flags)
++{
++	struct ghci_bo *bo;
++
++	if (!gdev->screen_size)
++		return ERR_PTR(-ENODEV);
++
++	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
++	if (!bo)
++		return ERR_PTR(-ENOMEM);
++
++	mutex_init(&bo->lock);
++	bo->flags = flags;
++	bo->is_dma = true;
++	bo->base.base.funcs = &ghci_gem_screen_funcs;
++	drm_gem_private_object_init(&gdev->drm, &bo->base.base,
++				    gdev->screen_size);
++	bo->dma_addr = gdev->screen_pa;
++	bo->gpu_addr = bo->dma_addr;
++	bo->gpu_mapped = true;
++	return bo;
++}
++
+ struct ghci_bo *ghci_bo_create(struct ghci_device *gdev, size_t size,
+ 			       u32 flags)
+ {
+diff -ruN a/ghci_hw.c b/ghci_hw.c
+--- a/ghci_hw.c	2026-12-20 14:26:29.864806572 +0000
++++ b/ghci_hw.c	2026-12-20 14:35:29.223946075 +0000
 @@ -156,27 +156,53 @@
  
  	gdev->dma_bits = bits;
@@ -323,8 +425,9 @@
  		return DRM_GHCI_PROTECTION_IOMMU;
  
  	return DRM_GHCI_PROTECTION_NONE;
---- a/ghci_ioctl.c
-+++ b/ghci_ioctl.c
+diff -ruN a/ghci_ioctl.c b/ghci_ioctl.c
+--- a/ghci_ioctl.c	2026-12-20 14:26:29.864870741 +0000
++++ b/ghci_ioctl.c	2026-12-20 18:25:24.523867515 +0000
 @@ -121,8 +121,8 @@
  						DRM_GHCI_ADDRESS_MMU :
  						DRM_GHCI_ADDRESS_FLAT,
@@ -336,7 +439,24 @@
  			.flags = (gdev->polled ? 0 : DRM_GHCI_DEV_INFO_IRQ) |
  				 (gdev->has_display ?
  					  DRM_GHCI_DEV_INFO_DISPLAY : 0),
-@@ -716,6 +716,18 @@
+@@ -169,7 +169,15 @@
+ 	    (args->flags & ~DRM_GHCI_BO_FLAGS))
+ 		return -EINVAL;
+ 
+-	bo = ghci_bo_create(gdev, args->size, args->flags);
++	if (args->flags & DRM_GHCI_BO_SCREEN) {
++		if (!drm_is_primary_client(file))
++			return -EACCES;
++		bo = ghci_bo_create_screen(gdev, args->flags);
++		if (!IS_ERR(bo))
++			args->size = bo->base.base.size;
++	} else {
++		bo = ghci_bo_create(gdev, args->size, args->flags);
++	}
+ 	if (IS_ERR(bo))
+ 		return PTR_ERR(bo);
+ 
+@@ -716,6 +724,18 @@
  			    in[i].addr < gdev->va_start ||
  			    end > gdev->va_end)
  				return -EINVAL;
@@ -355,8 +475,9 @@
  		} else {
  			u32 *kbuf = kvmalloc_array(in[i].dwords, sizeof(u32),
  						   GFP_KERNEL);
---- a/ghci_sched.c
-+++ b/ghci_sched.c
+diff -ruN a/ghci_sched.c b/ghci_sched.c
+--- a/ghci_sched.c	2026-12-20 14:26:29.864998893 +0000
++++ b/ghci_sched.c	2026-12-20 14:57:41.436408320 +0000
 @@ -92,6 +92,11 @@
  				job->chunks[i].dwords,
  			};
@@ -403,8 +524,9 @@
  
  	gdev->submit_wq = alloc_ordered_workqueue("ghci_sched", 0);
  	if (!gdev->submit_wq)
---- a/ghci_vm.c
-+++ b/ghci_vm.c
+diff -ruN a/ghci_vm.c b/ghci_vm.c
+--- a/ghci_vm.c	2026-12-20 14:26:29.865055210 +0000
++++ b/ghci_vm.c	2026-12-20 14:57:41.435832768 +0000
 @@ -24,6 +24,8 @@
  #include <drm/drm_managed.h>
  #include <drm/drm_print.h>
@@ -653,8 +775,29 @@
  			mutex_unlock(&gdev->ring_lock);
  			kfree(segs);
  			if (ret)
---- a/Kbuild
-+++ b/Kbuild
+diff -ruN a/include/uapi/drm/ghci_drm.h b/include/uapi/drm/ghci_drm.h
+--- a/include/uapi/drm/ghci_drm.h	2026-12-20 14:26:29.865322421 +0000
++++ b/include/uapi/drm/ghci_drm.h	2026-12-20 18:25:24.523326308 +0000
+@@ -183,7 +183,15 @@
+ 
+ /* Reserved for objects in the GPU's local memory (not yet supported). */
+ #define DRM_GHCI_BO_LOCAL	(1u << 2)
+-#define DRM_GHCI_BO_FLAGS	(DRM_GHCI_BO_NO_MMAP | DRM_GHCI_BO_SCANOUT)
++
++/*
++ * The object is the display's own memory (its size is that memory's, and is
++ * written back), where the board's description gives it to the GPU; only for
++ * the primary node.
++ */
++#define DRM_GHCI_BO_SCREEN	(1u << 3)
++#define DRM_GHCI_BO_FLAGS	(DRM_GHCI_BO_NO_MMAP | DRM_GHCI_BO_SCANOUT | \
++				 DRM_GHCI_BO_SCREEN)
+ 
+ /**
+  * struct drm_ghci_bo_create - DRM_IOCTL_GHCI_BO_CREATE
+diff -ruN a/Kbuild b/Kbuild
+--- a/Kbuild	2026-12-20 14:26:29.864299995 +0000
++++ b/Kbuild	2026-12-20 14:26:29.903516720 +0000
 @@ -11,7 +11,7 @@
  # (make dkms-source copies them there).
  #
