@@ -164,6 +164,47 @@ SoC and the board top take `RVV` (default off: `fpga/scripts/build.tcl`'s last a
 device tree has the ISA strings for it (`linux/build-dtb.sh` with `RVV=1`), and the kernel
 needs `CONFIG_RISCV_ISA_V=y` in `linux/kernel/legend64.fragment`.
 
+## Building the releases
+
+The top-level `Makefile` makes the releases' files again from source, and the software for the board. `make help` lists
+its targets; `make prereq` initialises the submodules and lists what the targets need, found or not:
+
+| target | makes | from | time |
+|---|---|---|---|
+| `make release-0.1.0` | `build/release/0.1.0/legend64_vc707.bit`, `flash.img` | tag `v0.1.0`, Vivado 2020.1 | about 1 hour |
+| `make release-0.2.0` | `build/release/0.2.0/legend64_vc707_100mhz.bit`, `flash_100mhz.img` | tag `v0.2.0` (`make bitstream100`) | about 5 hours |
+| `make release-0.3.0-gpu` | `build/release/0.3.0-gpu/legend64_vc707_gpu_75mhz.bit` | tag `v0.3.0-gpu` with Lumiere `8fc4433`, store pipes merged | about 1.5 hours |
+| `make gpu90` | `build/release/gpu90/legend64_vc707_gpu_90mhz.bit` (0000E490, not a release) | this checkout (`script/timing/close.sh`) | about 3 hours |
+| `make kernel`, `kernel-gpu` | `build/linux/Image`; `build/linux-gpu/Image` and `modules/` with the GPU's driver | mainline 6.18.64, downloaded and checked | 10 minutes |
+| `make dtb`, `dtb-gpu` | `linux/out/legend64-vc707.dtb` (SD, display, vector, bit manipulation; and the GPU) | `linux/dts` | seconds |
+| `make opensbi` | `linux/out/fw_jump.bin` | `third_party/opensbi` | minutes |
+| `make mesa` | `build/mesa/dest/opt/ghci-mesa`: OpenGL through the GPU, for the board's `/opt/ghci-mesa` | Mesa 26.3.1, downloaded and checked | 15 minutes |
+| `make xorg`, `demo` | `build/xorg/legend_drv.so`, `build/demo/gldemo` | `fpga/lowrisc-vc707/linux` | seconds |
+
+Each `release-*` target checks its tag out in its directory (`build/release/<version>/src`, a git worktree with the
+submodules its build reads), builds there, and writes `SHA256SUMS`. A rebuilt bitstream differs from the released one in
+its header's date and time. The GPU's source is Lumiere fetched at the pinned commit, made into the builds' form by
+`fpga/lowrisc-vc707/gpu/slim.sh`. The release notes' pictures and film are not made by these targets.
+
+Variables, on the command line or in the environment:
+
+| | default | |
+|---|---|---|
+| `LEGEND64_TOOLS` | the main worktree of this checkout | where `tools/root` (`riscv64-unknown-elf-gcc`, `dtc`) and `linux/tools/root` (`riscv64-linux-gnu-gcc` for the kernel) are |
+| `VIVADO`, `VIVADO_2020_1` | `/opt/Xilinx/Vivado/2020.2/bin/vivado`, `.../2020.1/...` | |
+| `ROOT` | `/srv/nfs/fable64` | the board's Debian root, the sysroot of `mesa`, `xorg` and `demo` |
+| `LUMIERE` | fetched into `build/lumiere` | a Lumiere checkout to use instead |
+| `OUT` | `build` | |
+
+For example, with the toolchains under `~/riscv`:
+
+    make prereq LEGEND64_TOOLS=~/riscv
+    make release-0.3.0-gpu LEGEND64_TOOLS=~/riscv
+
+On the build host, besides Vivado: git, curl, python3, make; for `mesa`, `xorg` and `demo` also `riscv64-linux-gnu-gcc`
+and `-g++`, meson, ninja, pkg-config and Python's mako and yaml, and in `ROOT` the development packages of libdrm, X11,
+EGL and the X server (`xserver-xorg-dev`). The board's boot command line can be set with `BOOTARGS_NFS` for `dtb`.
+
 ## Dependencies
 
 Submodules, each pinned to the commit the design was built and tested with:

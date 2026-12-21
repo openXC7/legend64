@@ -426,7 +426,7 @@ keeps those copies apart; no clock cycle is added.
 | `make bitstream`'s steps, store pipes merged (0000E379, on the board since 20 December) | 75 MHz | +0.216 ns |
 | `make bitstream`'s steps, store pipes merged | 85 MHz | -0.064 ns |
 | `script/timing/close.sh` (synthesis with retiming, then the 100 MHz steps), store pipes merged (0000E386) | 85 MHz | +0.118 ns |
-| `close.sh`, store pipes merged | 90 MHz | -0.021 ns after the first steps after routing |
+| `close.sh`, store pipes merged (0000E390) | 90 MHz | 0.000 ns |
 | `close.sh`, store pipes apart (0000E490) | 90 MHz | +0.002 ns |
 | `close.sh`, either | 100 MHz | -1.15 ns |
 

@@ -9,6 +9,9 @@
 #
 #   linux/build-kernel.sh            -> $OUT/Image, $OUT/kernel.config   (OUT default: build/linux here)
 #   linux/build-kernel.sh menuconfig    edit the config, then save it back as lowrisc-vc707_defconfig
+#   GPU=<Lumiere checkout> linux/build-kernel.sh   with the Lumiere GPU's driver as a module (gpu/ghci-platform.patch on
+#                                    Lumiere's drivers/linux-dri, gpu/Kconfig): $OUT/Image, $OUT/modules/
+#                                    (OUT default: build/linux-gpu here)
 #
 # LEGEND64: the legend64 checkout (default: the one this is in); LEGEND64_TOOLS: the one with
 # linux/tools/root (the cross compiler, riscv64-linux-gnu-) and linux/dl (default: its main worktree).
@@ -16,7 +19,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 L=${LEGEND64:-$(cd "$here/../../.." && pwd)}
 T=${LEGEND64_TOOLS:-$(cd "$(git -C "$L" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)}
-OUT=${OUT:-$here/../build/linux}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+GPU=${GPU:-}; [ -z "$GPU" ] || GPU=$(cd "$GPU" && pwd)
+OUT=${OUT:-$here/../build/linux${GPU:+-gpu}}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 KVER=6.18.64
 src=$OUT/src/linux-$KVER build=$OUT/kbuild
 export PATH=$T/linux/tools/root/usr/bin:$PATH
@@ -43,11 +47,22 @@ cp "$here/lowrisc_sd.c" "$here/sdhci-lowrisc.c" "$src/drivers/mmc/host/"
 cp "$here/lowrisc_con.c" "$src/drivers/video/console/"
 cp "$here/lowrisc_fb.c" "$src/drivers/video/fbdev/"
 cp "$L/linux/drivers/legend_eth.c" "$src/drivers/net/ethernet/legend/"
+if [ -n "$GPU" ]; then  # Lumiere's driver, changed for a device of the system-on-chip, as drivers/gpu/drm/ghci
+    g=$src/drivers/gpu/drm/ghci; rm -rf "$g"; mkdir -p "$g/hw"
+    (cd "$GPU/drivers/linux-dri" && cp -r *.c *.h compat include Kbuild "$g/")
+    patch -d "$g" -p1 --no-backup-if-mismatch -s < "$here/gpu/ghci-platform.patch"
+    mv "$g/Kbuild" "$g/Makefile"; cp "$here/gpu/Kconfig" "$g/"
+    for h in ghci_cmd.h ghci_frame.h ghci_layout.h ghci_packets.h ghci_regs.h; do cp "$GPU/include/$h" "$g/hw/"; done
+    grep -q 'drm/ghci/Kconfig' "$src/drivers/gpu/drm/Kconfig" || echo 'source "drivers/gpu/drm/ghci/Kconfig"' >> "$src/drivers/gpu/drm/Kconfig"
+    grep -q 'DRM_GHCI' "$src/drivers/gpu/drm/Makefile" || echo 'obj-$(CONFIG_DRM_GHCI) += ghci/' >> "$src/drivers/gpu/drm/Makefile"
+fi
 
 mk() { make -C "$src" O="$build" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- "$@"; }
 mkdir -p "$build"
 if [ ! -f "$build/.config" ] || [ "$here/lowrisc-vc707_defconfig" -nt "$build/.config" ]; then
-    cp "$here/lowrisc-vc707_defconfig" "$build/.config"; mk -s olddefconfig
+    cp "$here/lowrisc-vc707_defconfig" "$build/.config"
+    [ -z "$GPU" ] || printf '%s\n' CONFIG_MODULES=y CONFIG_MODULE_UNLOAD=y CONFIG_DRM=y CONFIG_DRM_GHCI=m >> "$build/.config"
+    mk -s olddefconfig
 fi
 if [ "${1:-}" = menuconfig ]; then
     mk menuconfig; mk -s savedefconfig; cp "$build/defconfig" "$here/lowrisc-vc707_defconfig"
@@ -55,6 +70,10 @@ if [ "${1:-}" = menuconfig ]; then
 fi
 mk -j"$(nproc)" Image
 cp "$build/arch/riscv/boot/Image" "$OUT/Image"; cp "$build/.config" "$OUT/kernel.config"
+if [ -n "$GPU" ]; then
+    mk -j"$(nproc)" modules; rm -rf "$OUT/modules"; mk -s modules_install INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1
+    echo "$OUT/modules: $(find "$OUT/modules" -name '*.ko' | wc -l) modules"
+fi
 # the kernel is loaded at 0x8020_0000 and the device tree at 0x8220_0000: its whole footprint must end below
 end=$(awk '$3=="_end"{print $1}' "$build/System.map"); start=$(awk '$3=="_start"{print $1}' "$build/System.map")
 top=$((0x80200000 + 0x$end - 0x$start))
