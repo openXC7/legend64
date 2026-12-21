@@ -10,7 +10,7 @@ LUM_URL=https://github.com/awemorris/lumiere-gpu; LUM_REV=8fc44338a34a23af5c7232
 lumiere() { # the GPU's source as the builds use it, in $out/gpu: <PIPES (merged or "")>
     local s=${LUMIERE:-$out/lumiere}
     [ -n "${LUMIERE:-}" ] || [ -d "$s/.git" ] || git clone -q "$LUM_URL" "$s"
-    [ "$(git -C "$s" rev-parse HEAD)" = $LUM_REV ] || git -C "$s" checkout -q --detach $LUM_REV
+    [ ! -d "$s/.git" ] || [ "$(git -C "$s" rev-parse HEAD)" = $LUM_REV ] || git -C "$s" checkout -q --detach $LUM_REV
     rm -rf "$out/gpu"; PIPES=$1 "$here/fpga/lowrisc-vc707/gpu/slim.sh" "$s" "$out/gpu"; }
 checkout() { # <tag>: its source in $out/src, with its submodules, and the toolchain linked in
     local w=$out/src

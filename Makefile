@@ -22,7 +22,7 @@ VIVADO         ?= /opt/Xilinx/Vivado/2020.2/bin/vivado
 VIVADO_2020_1  ?= /opt/Xilinx/Vivado/2020.1/bin/vivado
 ROOT           ?= /srv/nfs/fable64
 OUT            ?= $(CURDIR)/build
-# a Lumiere checkout to use instead of fetching one (it is set to the pinned commit)
+# a Lumiere checkout to use instead of fetching one (set to the pinned commit; a tree that is not a checkout is used as it is)
 LUMIERE        ?=
 export LEGEND64_TOOLS VIVADO VIVADO_2020_1 ROOT LUMIERE
 
@@ -63,8 +63,8 @@ opensbi:
 # Lumiere at the commit these builds were made with
 lumiere:
 	@if [ -z "$(LUMIERE)" ] && [ ! -d $(OUT)/lumiere/.git ]; then git clone -q $(LUM_URL) $(OUT)/lumiere; fi
-	@[ "$$(git -C $(LUMSRC) rev-parse HEAD)" = $(LUM_REV) ] || git -C $(LUMSRC) checkout -q --detach $(LUM_REV)
-	@echo "Lumiere: $(LUMSRC) at $(LUM_REV)"
+	@if [ -d $(LUMSRC)/.git ]; then [ "$$(git -C $(LUMSRC) rev-parse HEAD)" = $(LUM_REV) ] || git -C $(LUMSRC) checkout -q --detach $(LUM_REV); \
+	  echo "Lumiere: $(LUMSRC) at $(LUM_REV)"; else echo "Lumiere: $(LUMSRC), not a git checkout: taken to be $(LUM_REV)"; fi
 
 mesa: lumiere
 	LUMIERE=$(LUMSRC) OUT=$(OUT)/mesa $(BRD)/linux/gpu/build-mesa.sh
