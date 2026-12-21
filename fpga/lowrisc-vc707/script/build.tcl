@@ -34,7 +34,8 @@ if {[info exists ::env(LEGEND_SD)]} {set sdcard $::env(LEGEND_SD)}
 # inter-frame gap only once after reset, and sends every later frame one byte behind the last)
 file mkdir $out
 create_project -in_memory -part xc7vx485tffg1761-2
-set_property board_part xilinx.com:vc707:part0:1.4 [current_project]
+# the VC707 board, 1.4 in Vivado 2020.x; the newest this Vivado knows (2017.2 has 1.3)
+set_property board_part [lindex [lsort -dictionary [get_board_parts -quiet xilinx.com:vc707:part0:*]] end] [current_project]
 
 # the core: legend64, or (LEGEND_CORE=wally, CVW=<cvw checkout>) Wally in its place (wally/legend64_wally.sv)
 set core_src [list $root/rtl/legend64.sv $root/rtl/legend64_rvc.sv $root/rtl/legend64_fpu.sv $root/rtl/legend64_vec.sv]
@@ -95,13 +96,15 @@ if {[envor LEGEND_BM 0] eq "none"} {lappend bmdef -verilog_define LEGEND_NO_BITM
 foreach g [envor LEGEND_GENERICS ""] {lappend bmdef -generic $g}
 # LEGEND_GPU=gfx or compute (or a directory with an atg_config.vh in it): with the Lumiere GPU (src/gpu_periph.sv) in that
 # form, from the checkout LEGEND_LUMIERE (see README for the version)
+# LEGEND_GPU_SV: names of its files to read as SystemVerilog, or all (Vivado 2017.2 needs that, for their $clog2)
 set gpu_inc {}
 if {[envor LEGEND_GPU 0] ne "0"} {
     set gcfg $::env(LEGEND_GPU); if {![file exists $gcfg/atg_config.vh]} {set gcfg $brd/gpu/$gcfg}
     set lum [envor LEGEND_LUMIERE $brd/build/lumiere/src]
     if {![file exists $gcfg/atg_config.vh] || ![file exists $lum/rtl/gpu/top/atg_top.v]} {error "LEGEND_GPU: no $gcfg/atg_config.vh or no GPU in $lum"}
     foreach f [lsort [exec find $lum/rtl -name *.v]] {
-        if {![string match */rtl/bsp/generic/* $f] && ![string match */rtl/bsp/pcie/* $f]} {read_verilog $f}
+        if {![string match */rtl/bsp/generic/* $f] && ![string match */rtl/bsp/pcie/* $f]} {
+            if {[envor LEGEND_GPU_SV ""] eq "all" || [file tail $f] in [envor LEGEND_GPU_SV ""]} {read_verilog -sv $f} else {read_verilog $f}}
     }
     read_verilog -sv [list $brd/src/gpu_periph.sv $brd/src/gpu_bridge.sv]
     # (this form's settings first: the checkout may have a header of its own from its own build)
