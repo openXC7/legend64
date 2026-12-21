@@ -379,7 +379,7 @@ to spare.
 
 On the board (by JTAG, Debian over NFS): CoreMark 330 a second, 344 with Zba, Zbb, Zbs, Zbc and Zicond (280 and 291 at 85 MHz).
 
-## The GPU (branch `lumiere-gpu`, not tried on the board)
+## The GPU (branch `lumiere-gpu`)
 
 `LEGEND_GPU=compute` or `gfx` in `make bitstream`'s environment puts the Lumiere GPU (ATG1,
 https://github.com/awemorris/lumiere-gpu, zlib licence) beside the core. Its sources are not here: `LEGEND_LUMIERE` is a
@@ -392,6 +392,8 @@ checkout of it (default `build/lumiere/src`), and the version used is `8fc44338a
 | `src/gpu_periph.sv` | the GPU as a device: registers, memory, one interrupt; no display and no memory of its own |
 | `src/gpu_bridge.sv` | its register slave on the register port, and its memory master on the device port into the cache |
 | `gpu/compute`, `gpu/gfx` | its settings (`atg_config.vh`): the project's two minimal forms for an FPGA, with the changes below |
+| `gpu/gfxblt` | the graphics form with the fill and copy unit: the one the bitstreams on the board are built with |
+| `gpu/slim.sh` | the GPU's source as these builds use it (`LEGEND_LUMIERE`): see "Clock rates with the GPU" |
 | `tb/build_gpu.sh` | the simulations: the bridge on the real cache with random traffic, and the GPU itself behind it |
 
 Its registers are 128 KiB at `0x4010_0000`, its interrupt is PLIC source 3, and its memory traffic goes through the cache after
@@ -406,3 +408,33 @@ fill and copy unit (`CFG_HAS_BLT` 1) here, which the project's has not. In simul
 a session with page tables, fills and copies a buffer through them, in memory and on the screen, and raises its interrupt. The
 graphics form has done the same in memory, its firmware doing the fills and copies. No shader has been run. Its Linux
 driver is for PCI only and would need a platform binding.
+
+Since then the graphics form has run on the board: Linux's driver for it as a platform device (`linux/gpu`), OpenGL through
+Mesa, an X driver (`linux/xorg`) and OpenGL scenes (`linux/demo`).
+
+### Clock rates with the GPU
+The GPU's source as built here is `gpu/slim.sh`'s output: Lumiere's RTL keeps many registers and LUTs as they are
+(`dont_touch`, `keep`, `equivalent_register_removal`) for its own boards' timing, and those attributes are renamed to mean
+nothing. But then Vivado merged the copies of the command processor's store pipe (`atg_cp_st_pipe.v`, one for each unit)
+into one register wired across the chip: 12.7 ns of wiring and no logic, the GPU's worst paths at 75 MHz. `slim.sh`
+keeps those copies apart; no clock cycle is added.
+
+`gpu/gfxblt`, 1 MiB cache, dual issue, vector unit, the core on the memory controller's clock (`fpga/litedram/build<MHz>`):
+
+| | clock | worst setup slack |
+|---|---|---|
+| `make bitstream`'s steps, store pipes merged (0000E379, on the board since 20 December) | 75 MHz | +0.216 ns |
+| `make bitstream`'s steps, store pipes merged | 85 MHz | -0.064 ns |
+| `script/timing/close.sh` (synthesis with retiming, then the 100 MHz steps), store pipes merged (0000E386) | 85 MHz | +0.118 ns |
+| `close.sh`, store pipes merged | 90 MHz | -0.021 ns after the first steps after routing |
+| `close.sh`, store pipes apart (0000E490) | 90 MHz | +0.002 ns |
+| `close.sh`, either | 100 MHz | -1.15 ns |
+
+0000E490 on the board: the GPU's tests and `xcheck`'s pictures right, CoreMark 298 a second, the OpenGL scenes a quarter faster
+than at 75 MHz. At 100 MHz nineteen in twenty of the worst paths are the core's and the cache's, the ones met at 100 MHz
+without the GPU: with it, 263,000 LUTs (87 %) against 55,000, and the core's logic is no longer placed close together.
+
+    LEGEND_GPU=gfxblt LEGEND_LUMIERE=<slim.sh's output> LEGEND_ETH=... LEGEND_LITEDRAM=$PWD/../litedram/build90 \
+      LEGEND_BOOT_HEX=<make monitor's boot.hex for that controller> script/timing/close.sh ../.. build/out90 0000E490 90
+
+`close.sh` is `close100.sh` for any clock; these builds ran its steps from a script of their own, not from it.
