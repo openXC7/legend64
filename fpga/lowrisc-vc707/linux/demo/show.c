@@ -20,7 +20,10 @@ static int W, H, S, pitch, px, py, mapped, flip; static uint32_t *img, *out[2], 
 static Display *xd; static Window xw; static Atom wm_delete; static EGLDisplay ed;
 static PFNEGLCREATESYNCKHRPROC mksync; static PFNEGLCLIENTWAITSYNCKHRPROC waitsync; static PFNEGLDESTROYSYNCKHRPROC rmsync;
 static double t0;
-double show_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+/* SHOW_RECORD=file (- for standard output, the program's own output going to standard error): each frame is written there,
+ * W x H, as RGB bytes from the top row down, and not shown; time is then frames / SHOW_FPS (25), as a movie plays it */
+static FILE *rec; static double fps; static long frames;
+double show_now(void) { struct timespec t; if (rec) return frames / fps; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static int no(const char *s) { fprintf(stderr, "show: %s (EGL %x, GL %x)\n", s, eglGetError(), eglGetCurrentContext() ? glGetError() : 0); return -1; }
 static void place(void) { Window c; if (xw) XTranslateCoordinates(xd, xw, DefaultRootWindow(xd), 0, 0, &px, &py, &c); }
 
@@ -29,6 +32,11 @@ int show_open(const char *title, int w, int h, int scale)
 	PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
 	EGLContext c; GLuint tx, rb, mo; size_t size; int fd;
 	W = w; H = h; S = scale; pitch = (W * 4 + 63) & ~63;
+	if (getenv("SHOW_RECORD")) {
+		const char *r = getenv("SHOW_RECORD"); fps = getenv("SHOW_FPS") ? atof(getenv("SHOW_FPS")) : 25; if (fps <= 0) fps = 25;
+		if (!strcmp(r, "-")) { int d = dup(1); dup2(2, 1); rec = fdopen(d, "w"); } else rec = fopen(r, "w");
+		if (!rec) { perror(r); return -1; }
+	}
 	if (!(out[0] = gpu_open("/dev/dri/card0", 2 * W * S * 4 * H))) return no("the GPU");
 	out[1] = (uint32_t *)((char *)out[0] + W * S * 4 * H);
 	if (!gpd || !(ed = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, 0)) || !eglInitialize(ed, 0, 0)) return no("EGL");
@@ -65,7 +73,7 @@ int show_open(const char *title, int w, int h, int scale)
 	}
 	glViewport(0, 0, W, H);
 	px = (SW - W * S) / 2; py = (SH - H * S) / 2; if (show_x >= 0) px = show_x; if (show_y >= 0) py = show_y; mapped = 1;
-	if (getenv("DISPLAY") && (xd = XOpenDisplay(0))) {
+	if (!rec && getenv("DISPLAY") && (xd = XOpenDisplay(0))) {
 		XSizeHints sh = {   .flags = USPosition | USSize | PMinSize | PMaxSize, .x = px, .y = py, .width = W * S, .height = H * S, .min_width = W * S, .max_width = W * S, .min_height = H * S, .max_height = H * S };
 		XSetWindowAttributes a = { .background_pixmap = None, .event_mask = KeyPressMask | StructureNotifyMask | VisibilityChangeMask };
 		xw = XCreateWindow(xd, DefaultRootWindow(xd), px, py, W * S, H * S, 0, CopyFromParent, InputOutput, CopyFromParent, CWBackPixmap | CWEventMask, &a);
@@ -90,6 +98,18 @@ static void row(uint64_t *d, const uint64_t *s, int n)
 int show_frame(void)
 {
 	double t1 = show_now(), t2, t3; int key = 0, dp = W * S * 4; uint32_t *o = out[flip];
+	if (rec) {                                              /* this frame, when it is drawn, to the file */
+		static uint8_t *line; if (!line) line = malloc(W * 3);
+		if (show_shared) glFinish(); else { glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, img); pitch = W * 4; }
+		t2 = show_now();
+		for (int y = H; y--;) {
+			const uint32_t *f = (const uint32_t *)((char *)img + y * pitch);
+			for (int x = 0; x < W; x++) { line[3 * x] = f[x] >> 16; line[3 * x + 1] = f[x] >> 8; line[3 * x + 2] = f[x]; }
+			if (fwrite(line, 3, W, rec) != (size_t)W) return -1;
+		}
+		frames++; show_ms[0] = (t1 - t0) * 1e3; show_ms[1] = show_ms[2] = show_ms[3] = 0; t0 = show_now();
+		return gpu_failed() ? -1 : 0;
+	}
 	if (show_shared) {                                      /* the GPU goes on with this one; the one before it goes to the screen */
 		sent[draw_in] = mksync(ed, EGL_SYNC_FENCE_KHR, 0); glFlush(); draw_in ^= 1; img = imgs[draw_in]; show_fb = fbs[draw_in]; glBindFramebuffer(GL_FRAMEBUFFER, show_fb);
 		EGLSyncKHR f = sent[draw_in];
@@ -138,4 +158,4 @@ int show_save(const char *file)                                /* the last frame
 	for (int y = H; y--;) for (int x = 0; x < W; x++) { uint32_t v = ((uint32_t *)((char *)img + y * pitch))[x]; putc(v >> 16 & 255, f); putc(v >> 8 & 255, f); putc(v & 255, f); }
 	return fclose(f);
 }
-void show_close(void) { gpu_sync(); if (xd) XCloseDisplay(xd); gpu_close(); }
+void show_close(void) { gpu_sync(); if (xd) XCloseDisplay(xd); if (rec) fclose(rec); gpu_close(); }
