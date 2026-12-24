@@ -61,7 +61,10 @@ mk() { make -C "$src" O="$build" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- "$@
 mkdir -p "$build"
 if [ ! -f "$build/.config" ] || [ "$here/lowrisc-vc707_defconfig" -nt "$build/.config" ]; then
     cp "$here/lowrisc-vc707_defconfig" "$build/.config"
-    [ -z "$GPU" ] || printf '%s\n' CONFIG_MODULES=y CONFIG_MODULE_UNLOAD=y CONFIG_DRM=y CONFIG_DRM_GHCI=m >> "$build/.config"
+    # the GPU kernel as the board runs it: the driver as a module, which can be unloaded even when held (ghci's reload),
+    # debugfs (DRM's state under /sys/kernel/debug/dri) and the hardware random number generator framework
+    [ -z "$GPU" ] || printf '%s\n' CONFIG_MODULES=y CONFIG_MODULE_UNLOAD=y CONFIG_MODULE_FORCE_UNLOAD=y CONFIG_DRM=y \
+        CONFIG_DRM_GHCI=m CONFIG_DEBUG_FS=y CONFIG_HW_RANDOM=y >> "$build/.config"
     mk -s olddefconfig
 fi
 if [ "${1:-}" = menuconfig ]; then
